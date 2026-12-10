@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -466,4 +467,278 @@ func TestThirtyTwoLongReadings(t *testing.T) {
 			t.Fatalf("reading %d is named %v", i, got)
 		}
 	}
+}
+
+// closedPort is a port nothing listens on.
+func closedPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	return port
+}
+
+// silentPort accepts connections and never answers.
+func silentPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var held []net.Conn
+	t.Cleanup(func() {
+		l.Close()
+		mu.Lock()
+		for _, c := range held {
+			c.Close()
+		}
+		mu.Unlock()
+	})
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, c)
+			mu.Unlock()
+		}
+	}()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func status(r rig, state, err string) func() bool {
+	return func() bool { s := r.p.Status(); return s.State == state && s.Error == err }
+}
+
+func absent(b *mqtttest.Broker, topic string) func() bool {
+	return func() bool { _, ok := b.Retained(topic); return !ok }
+}
+
+func TestADeviceDeletedInHASwitchesItOff(t *testing.T) {
+	b := mqtttest.Start(t)
+	hub := newHub(b)
+	r := newPublisher(t, hub, nil)
+	connected(t, r.p)
+	b.Publish(topics.Config, nil, true)
+	mqtttest.Eventually(t, "SwitchOff called", func() bool { return r.switchOffs() == 1 })
+	mqtttest.Eventually(t, "offline", retained(b, topics.Availability, "offline"))
+	mqtttest.Eventually(t, "off, deleted", status(r, "off", "deleted in Home Assistant"))
+	time.Sleep(1500 * time.Millisecond)
+	if n := len(b.Connects()); n != 1 {
+		t.Fatalf("%d connects while held", n)
+	}
+	// Changed() doesn't block: wait until the publisher has read HA off before switching it on again.
+	hub.edit(func(c *config.Config) { c.HA.Enabled = false })
+	n := hub.offCount()
+	r.p.Changed()
+	mqtttest.Eventually(t, "HA seen off", func() bool { return hub.offCount() > n })
+	hub.edit(func(c *config.Config) { c.HA.Enabled = true })
+	r.p.Changed()
+	mqtttest.Eventually(t, "a new CONNECT", func() bool { return len(b.Connects()) == 2 })
+	connected(t, r.p)
+	if _, ok := b.Retained(topics.Config); !ok {
+		t.Fatal("no config after switching on again")
+	}
+	if r.switchOffs() != 1 {
+		t.Fatalf("SwitchOff called %d times", r.switchOffs())
+	}
+}
+
+func TestRemoveEmptiesTheBrokersTopics(t *testing.T) {
+	b := mqtttest.Start(t)
+	r := newPublisher(t, newHub(b), nil)
+	connected(t, r.p)
+	mqtttest.Eventually(t, "HWiNFO ok", retained(b, topics.HWiNFO, "ok"))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.p.Remove(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, topic := range []string{topics.Config, topics.Availability, topics.HWiNFO} {
+		mqtttest.Eventually(t, topic+" emptied", absent(b, topic))
+	}
+	mqtttest.Eventually(t, "a clean disconnect", func() bool { return b.Disconnects() == 1 })
+	mqtttest.Eventually(t, "off", status(r, "off", ""))
+	time.Sleep(1500 * time.Millisecond)
+	if len(b.Connects()) != 1 || r.switchOffs() != 0 {
+		t.Fatalf("connects %d, switch-offs %d", len(b.Connects()), r.switchOffs())
+	}
+}
+
+func TestRemoveWhileOffConnectsOnce(t *testing.T) {
+	b := mqtttest.Start(t)
+	hub := newHub(b)
+	hub.edit(func(c *config.Config) { c.HA.Enabled = false })
+	b.SetRetained(topics.Config, []byte(`{"cmps":{}}`))
+	r := newPublisher(t, hub, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.p.Remove(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Connects()) != 1 {
+		t.Fatalf("%d connects", len(b.Connects()))
+	}
+	mqtttest.Eventually(t, "the config gone", absent(b, topics.Config))
+	mqtttest.Eventually(t, "no client left", func() bool { return b.Clients() == 0 })
+}
+
+func TestRemoveWithoutABroker(t *testing.T) {
+	b := mqtttest.Start(t)
+	hub := newHub(b)
+	hub.edit(func(c *config.Config) { c.HA.Enabled = false; c.HA.Host = "" })
+	r := newPublisher(t, hub, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.p.Remove(ctx); err == nil || err.Error() != "set the broker first" {
+		t.Fatalf("no host: %v", err)
+	}
+	port := closedPort(t)
+	hub.edit(func(c *config.Config) { c.HA.Host = "127.0.0.1"; c.HA.Port = port })
+	if err := r.p.Remove(ctx); err == nil || err.Error() != fmt.Sprintf("can't reach 127.0.0.1:%d", port) {
+		t.Fatalf("a closed port: %v", err)
+	}
+}
+
+func TestARemoveThatTimesOutWedgesNothing(t *testing.T) {
+	b := mqtttest.Start(t)
+	hub := newHub(b)
+	port := silentPort(t)
+	hub.edit(func(c *config.Config) { c.HA.Enabled = false; c.HA.Port = port })
+	r := newPublisher(t, hub, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := r.p.Remove(ctx); err == nil {
+		t.Fatal("a silent broker removed the device")
+	}
+	if d := time.Since(start); d > 1500*time.Millisecond {
+		t.Fatalf("Remove took %v", d)
+	}
+	r.cancel()
+	select {
+	case <-r.done:
+	case <-time.After(time.Second):
+		t.Fatal("Run didn't return after a timed-out Remove")
+	}
+}
+
+func TestADeniedSubscriptionSaysSo(t *testing.T) {
+	b := mqtttest.Start(t)
+	b.DenySubscribe("homeassistant/status")
+	r := newPublisher(t, newHub(b), nil)
+	mqtttest.Eventually(t, "refused subscriptions",
+		status(r, "error", "the broker refused the subscriptions (check its ACL)"))
+	time.Sleep(2500 * time.Millisecond)
+	if n := len(b.Connects()); n != 1 {
+		t.Fatalf("%d connects", n)
+	}
+}
+
+func TestANewPrefixEmptiesTheOldConfig(t *testing.T) {
+	b := mqtttest.Start(t)
+	hub := newHub(b)
+	r := newPublisher(t, hub, nil)
+	connected(t, r.p)
+	hub.edit(func(c *config.Config) { c.HA.Prefix = "ha2" })
+	r.p.Changed()
+	mqtttest.Eventually(t, "the old config gone", absent(b, topics.Config))
+	mqtttest.Eventually(t, "the new config", func() bool {
+		_, ok := b.Retained("ha2/device/reflbo-stats-61c11b68/config")
+		return ok
+	})
+	connected(t, r.p)
+	if r.switchOffs() != 0 {
+		t.Fatal("a new prefix counted as a deletion")
+	}
+}
+
+func TestARefusedLoginWaitsForNewSettings(t *testing.T) {
+	b := mqtttest.Start(t)
+	b.SetLogin("reflbo-stats", "right")
+	hub := newHub(b)
+	hub.edit(func(c *config.Config) { c.HA.Password = "sealed:wrong" })
+	r := newPublisher(t, hub, nil)
+	mqtttest.Eventually(t, "a refused login", status(r, "error", "the broker refused the login"))
+	time.Sleep(2500 * time.Millisecond)
+	if n := len(b.Connects()); n != 1 {
+		t.Fatalf("%d connects after a refused login", n)
+	}
+	hub.edit(func(c *config.Config) { c.HA.Password = "sealed:right" })
+	r.p.Changed()
+	connected(t, r.p)
+
+	b2 := mqtttest.Start(t)
+	b2.RefuseWith(3)
+	r2 := newPublisher(t, newHub(b2), nil)
+	mqtttest.Eventually(t, "code 3", status(r2, "error", "the broker refused (code 3)"))
+	within(t, 2500*time.Millisecond, "a second CONNECT", func() bool { return len(b2.Connects()) >= 2 })
+}
+
+func TestALostConnectionComesBack(t *testing.T) {
+	b := mqtttest.Start(t)
+	r := newPublisher(t, newHub(b), nil)
+	connected(t, r.p)
+	b.Drop()
+	mqtttest.Eventually(t, "the will", retained(b, topics.Availability, "offline"))
+	mqtttest.Eventually(t, "lost", func() bool {
+		return strings.HasPrefix(r.p.Status().Error, "the connection was lost, trying again in ")
+	})
+	within(t, 3*time.Second, "connected again", func() bool { return r.p.Status().State == "connected" })
+	mqtttest.Eventually(t, "online", retained(b, topics.Availability, "online"))
+}
+
+func TestAnUnreachableBroker(t *testing.T) {
+	b := mqtttest.Start(t)
+	hub := newHub(b)
+	port := closedPort(t)
+	hub.edit(func(c *config.Config) { c.HA.Port = port })
+	r := newPublisher(t, hub, nil)
+	mqtttest.Eventually(t, "can't reach", status(r, "error", fmt.Sprintf("can't reach 127.0.0.1:%d", port)))
+}
+
+func quitWithin(t *testing.T, r rig, d time.Duration) {
+	t.Helper()
+	start := time.Now()
+	r.cancel()
+	select {
+	case <-r.done:
+	case <-time.After(d):
+		t.Fatalf("Run didn't return within %v", d)
+	}
+	t.Logf("Run returned in %v", time.Since(start))
+}
+
+func TestQuitSaysOfflineWithinASecond(t *testing.T) {
+	b := mqtttest.Start(t)
+	r := newPublisher(t, newHub(b), nil)
+	connected(t, r.p)
+	quitWithin(t, r, time.Second)
+	mqtttest.Eventually(t, "offline", retained(b, topics.Availability, "offline"))
+	mqtttest.Eventually(t, "a clean disconnect", func() bool { return b.Disconnects() == 1 })
+}
+
+func TestQuitWhileTheBrokerIsSilent(t *testing.T) {
+	b := mqtttest.Start(t)
+	hub := newHub(b)
+	port := silentPort(t)
+	hub.edit(func(c *config.Config) { c.HA.Port = port })
+	r := newPublisher(t, hub, nil)
+	mqtttest.Eventually(t, "connecting", func() bool { return r.p.Status().State == "connecting" })
+	time.Sleep(200 * time.Millisecond)
+	quitWithin(t, r, time.Second)
+}
+
+func TestQuitWithAnUnansweredPublish(t *testing.T) {
+	b := mqtttest.Start(t)
+	r := newPublisher(t, newHub(b), nil)
+	connected(t, r.p)
+	b.HoldAcks(true)
+	quitWithin(t, r, 1200*time.Millisecond)
 }

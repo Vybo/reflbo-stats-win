@@ -3,10 +3,14 @@ package ha
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,18 +46,28 @@ type Status struct {
 }
 
 const (
-	keepAlive  = 30 * time.Second
-	birthTopic = "homeassistant/status"
+	keepAlive    = 30 * time.Second
+	birthTopic   = "homeassistant/status"
+	removeWait   = 5 * time.Second // a Remove's own connection, and its empty publishes
+	lostLasting  = time.Minute     // a connection up this long starts the backoff again
+	deletedInHA  = "deleted in Home Assistant"
+	refusedLogin = "the broker refused the login"
+	refusedSubs  = "the broker refused the subscriptions (check its ACL)"
 )
+
+var errQuitting = errors.New("the app is quitting")
 
 // Publisher keeps a session with the broker in Hub.Config().HA and publishes the readings to it (spec §6a).
 type Publisher struct {
 	o       Options
 	log     *log.Logger
 	changed chan struct{}
+	removes chan removeRequest
+	stopped chan struct{} // closed when Run returns
 
-	mu     sync.Mutex
-	status Status
+	mu        sync.Mutex
+	status    Status
+	lostUntil time.Time // while the status is a lost connection: when it tries again
 
 	// waits, shortened by the tests
 	collect        time.Duration
@@ -70,7 +84,8 @@ func New(o Options) *Publisher {
 		l = log.Default()
 	}
 	return &Publisher{
-		o: o, log: l, changed: make(chan struct{}, 1), status: Status{State: "off"},
+		o: o, log: l, changed: make(chan struct{}, 1), removes: make(chan removeRequest), stopped: make(chan struct{}),
+		status:         Status{State: "off"},
 		collect:        2 * time.Second,
 		birthDelay:     func() time.Duration { return time.Second + rand.N(4*time.Second) },
 		afterDiscovery: 1500 * time.Millisecond,
@@ -91,7 +106,12 @@ func (p *Publisher) Changed() {
 func (p *Publisher) Status() Status {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.status
+	s := p.status
+	if !p.lostUntil.IsZero() {
+		n := max(1, int(math.Ceil(time.Until(p.lostUntil).Seconds())))
+		s.Error = fmt.Sprintf("the connection was lost, trying again in %d s", n)
+	}
+	return s
 }
 
 func (p *Publisher) DeviceID() string { return p.o.DeviceID }
@@ -99,6 +119,14 @@ func (p *Publisher) DeviceID() string { return p.o.DeviceID }
 func (p *Publisher) setStatus(state, err string) {
 	p.mu.Lock()
 	p.status.State, p.status.Error = state, err
+	p.lostUntil = time.Time{}
+	p.mu.Unlock()
+}
+
+func (p *Publisher) setLost(retry time.Duration) {
+	p.mu.Lock()
+	p.status.State, p.status.Error = "error", ""
+	p.lostUntil = time.Now().Add(retry)
 	p.mu.Unlock()
 }
 
@@ -113,41 +141,208 @@ type ending int
 
 const (
 	endSettings ending = iota // the settings call for another session, or for none
-	endFailed                 // it couldn't connect, or the connection ended
 	endQuit                   // Run's ctx ended
+	endDeleted                // HA deleted the device: stay off until HA is seen off
+	endRemoved                // Remove emptied the broker: stay off until HA is seen off
+	endRefused                // the login or the subscriptions were refused: wait for new settings
+	endFailed                 // it couldn't connect
+	endLost                   // a connection ended
 )
+
+// result is how a session ended, and the status's words for a failure.
+type result struct {
+	end ending
+	msg string
+	up  time.Duration // how long it was connected
+}
 
 // Run keeps the session the settings ask for until ctx ends.
 func (p *Publisher) Run(ctx context.Context) {
+	defer close(p.stopped)
+	held, deleted := false, false // held: off after a deletion or a Remove, until HA is seen off
 	for ctx.Err() == nil {
 		cfg := p.o.Hub.Config()
 		if !cfg.HA.Enabled {
-			p.setStatus("off", "")
+			held = false
+		}
+		if !cfg.HA.Enabled || held {
+			if deleted {
+				p.setStatus("off", deletedInHA)
+			} else {
+				p.setStatus("off", "")
+			}
 			p.o.Hub.SetHAInterval(0)
-			p.wait(ctx, time.Second)
+			if req, ok := p.wait(ctx, time.Second, nil); ok && p.removeOnce(ctx, req) {
+				held, deleted = true, false
+			}
 			continue
 		}
-		end, err := p.session(ctx, cfg)
-		switch end {
+		deleted = false
+		r := p.session(ctx, cfg)
+		var d time.Duration
+		var same *config.HomeAssistant
+		switch r.end {
 		case endQuit:
 			return
+		case endSettings:
+			continue
+		case endDeleted:
+			held, deleted = true, true
+			continue
+		case endRemoved:
+			held = true
+			continue
+		case endRefused:
+			p.setStatus("error", r.msg)
+			d, same = p.refusedWait, &cfg.HA
 		case endFailed:
-			p.setStatus("error", err.Error())
-			p.o.Hub.SetHAInterval(0)
-			p.wait(ctx, p.backoff.Next())
+			d = p.backoff.Next()
+			p.setStatus("error", r.msg)
+		case endLost:
+			if r.up >= lostLasting {
+				p.backoff.Reset()
+			}
+			d = p.backoff.Next()
+			p.setLost(d)
+		}
+		p.o.Hub.SetHAInterval(0)
+		if req, ok := p.wait(ctx, d, same); ok && p.removeOnce(ctx, req) {
+			held = true
 		}
 	}
 }
 
-// wait waits d, or until Changed or ctx.
-func (p *Publisher) wait(ctx context.Context, d time.Duration) {
+// wait waits d, or until ctx, a Remove, or Changed; with same, only a Changed that finds settings other than
+// same ends it.
+func (p *Publisher) wait(ctx context.Context, d time.Duration, same *config.HomeAssistant) (removeRequest, bool) {
 	t := time.NewTimer(d)
 	defer t.Stop()
-	select {
-	case <-ctx.Done():
-	case <-p.changed:
-	case <-t.C:
+	for {
+		select {
+		case <-ctx.Done():
+			return removeRequest{}, false
+		case <-t.C:
+			return removeRequest{}, false
+		case req := <-p.removes:
+			return req, true
+		case <-p.changed:
+			if same == nil {
+				return removeRequest{}, false
+			}
+			now := p.o.Hub.Config().HA
+			now.Problem = same.Problem
+			if now != *same {
+				return removeRequest{}, false
+			}
+		}
 	}
+}
+
+// removeRequest is a Remove waiting for Run's goroutine.
+type removeRequest struct {
+	ctx   context.Context
+	reply chan error // buffered: Run never waits on a caller that has gone
+}
+
+// Remove takes the device out of Home Assistant: an empty retained config, and the availability and HWiNFO
+// topics emptied, then a clean disconnect. Connected, it uses the session; otherwise one connection with the
+// saved settings. The publisher then stays off until it sees HA off in the settings. Its errors are the page's.
+func (p *Publisher) Remove(ctx context.Context) error {
+	req := removeRequest{ctx: ctx, reply: make(chan error, 1)}
+	select {
+	case p.removes <- req:
+	case <-ctx.Done():
+		return p.unreachable()
+	case <-p.stopped:
+		return errQuitting
+	}
+	select {
+	case err := <-req.reply:
+		return err
+	case <-ctx.Done():
+		return p.unreachable()
+	case <-p.stopped:
+		return errQuitting
+	}
+}
+
+// unreachable is a Remove's error when the broker didn't answer in time.
+func (p *Publisher) unreachable() error {
+	ha := p.o.Hub.Config().HA
+	if strings.TrimSpace(ha.Host) == "" {
+		return errors.New("set the broker first")
+	}
+	return fmt.Errorf("can't reach %s", addrOf(ha))
+}
+
+func addrOf(ha config.HomeAssistant) string { return net.JoinHostPort(ha.Host, strconv.Itoa(ha.Port)) }
+
+// dialError is a failed Dial in the page's words.
+func dialError(err error, addr string) string {
+	var refused *mqtt.RefusedError
+	switch {
+	case errors.As(err, &refused) && refused.Login():
+		return refusedLogin
+	case errors.As(err, &refused):
+		return refused.Error()
+	}
+	return "can't reach " + addr
+}
+
+// removeCtx ends with the request's ctx, with Run's, or after removeWait.
+func removeCtx(run, req context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(req, removeWait)
+	stop := context.AfterFunc(run, cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
+// emptyTopics empties the device's retained topics.
+func emptyTopics(ctx context.Context, conn *mqtt.Conn, t Topics) error {
+	for _, topic := range []string{t.Config, t.Availability, t.HWiNFO} {
+		if err := conn.Publish(ctx, mqtt.Message{Topic: topic, Retain: true}, 1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeOnce serves a Remove while there is no session, with one connection of its own; true once it removed.
+func (p *Publisher) removeOnce(run context.Context, req removeRequest) bool {
+	if req.ctx.Err() != nil {
+		return false
+	}
+	ha := p.o.Hub.Config().HA
+	if strings.TrimSpace(ha.Host) == "" {
+		req.reply <- errors.New("set the broker first")
+		return false
+	}
+	ctx, cancel := removeCtx(run, req.ctx)
+	defer cancel()
+	conn, err := mqtt.Dial(ctx, mqtt.Options{Addr: addrOf(ha), ClientID: "reflbostats" + p.o.DeviceID,
+		Username: ha.Username, Password: p.password(ha)})
+	if err != nil {
+		req.reply <- errors.New(dialError(err, addrOf(ha)))
+		return false
+	}
+	err = emptyTopics(ctx, conn, TopicsFor(ha.Prefix, p.o.DeviceID))
+	conn.Disconnect()
+	if err != nil {
+		req.reply <- fmt.Errorf("can't reach %s", addrOf(ha))
+		return false
+	}
+	p.setStatus("off", "")
+	req.reply <- nil
+	return true
+}
+
+// password opens the saved password; one that can't be opened counts as none.
+func (p *Publisher) password(ha config.HomeAssistant) string {
+	plain, err := p.o.Open(ha.Password)
+	if err != nil {
+		p.log.Printf("home assistant: the saved password can't be opened (%v); connecting without it", err)
+		return ""
+	}
+	return plain
 }
 
 // sameSession says whether two settings keep one session: everything but the interval matches.
@@ -158,30 +353,35 @@ func sameSession(a, b config.HomeAssistant) bool {
 }
 
 // session is one connection, from the dial to its end.
-func (p *Publisher) session(ctx context.Context, cfg config.Config) (ending, error) {
+func (p *Publisher) session(ctx context.Context, cfg config.Config) result {
 	ha := cfg.HA
 	t := TopicsFor(ha.Prefix, p.o.DeviceID)
 	p.setStatus("connecting", "")
-	password, err := p.o.Open(ha.Password)
-	if err != nil {
-		p.log.Printf("home assistant: the saved password can't be opened (%v); connecting without it", err)
-		password = ""
-	}
 	conn, err := mqtt.Dial(ctx, mqtt.Options{
-		Addr: net.JoinHostPort(ha.Host, strconv.Itoa(ha.Port)), ClientID: "reflbostats" + p.o.DeviceID,
-		Username: ha.Username, Password: password, KeepAlive: keepAlive,
+		Addr: addrOf(ha), ClientID: "reflbostats" + p.o.DeviceID,
+		Username: ha.Username, Password: p.password(ha), KeepAlive: keepAlive,
 		Will: &mqtt.Message{Topic: t.Availability, Payload: []byte("offline"), Retain: true},
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			return endQuit, ctx.Err()
+		var refused *mqtt.RefusedError
+		switch {
+		case ctx.Err() != nil:
+			return result{end: endQuit}
+		case errors.As(err, &refused) && refused.Login():
+			return result{end: endRefused, msg: refusedLogin}
 		}
-		return endFailed, err
+		return result{end: endFailed, msg: dialError(err, addrOf(ha))}
 	}
 	s := &live{p: p, ctx: ctx, conn: conn, ha: ha, t: t}
-	end, err := s.run()
+	r := s.run()
+	if r.end == endQuit {
+		s.goodbye()
+	}
 	conn.Close()
-	return end, err
+	if !s.since.IsZero() {
+		r.up = time.Since(s.since)
+	}
+	return r
 }
 
 // live is a connected session's state, owned by Run's goroutine.
@@ -197,21 +397,26 @@ type live struct {
 	sentStatus source.Status   // HWiNFO's status as last published; "" before the first
 	extra      *time.Timer     // the state once more after a discovery
 	birth      *time.Timer     // discovery again after HA's birth
+	since      time.Time       // when it was connected
 }
 
 func (s *live) publish(m mqtt.Message, qos byte) error { return s.conn.Publish(s.ctx, m, qos) }
 
 // fail turns a publish's error into the session's end.
-func (s *live) fail(err error) (ending, error) {
+func (s *live) fail(error) result {
 	if s.ctx.Err() != nil {
-		return endQuit, s.ctx.Err()
+		return result{end: endQuit}
 	}
-	return endFailed, err
+	return result{end: endLost}
 }
 
-func (s *live) run() (ending, error) {
+func (s *live) run() result {
 	p := s.p
 	if err := s.conn.Subscribe(s.ctx, birthTopic, s.t.Config); err != nil {
+		if errors.Is(err, mqtt.ErrSubscriptionRefused) {
+			s.conn.Disconnect()
+			return result{end: endRefused, msg: refusedSubs}
+		}
 		return s.fail(err)
 	}
 	s.carried = s.collect()
@@ -226,6 +431,7 @@ func (s *live) run() (ending, error) {
 	}
 	p.o.Hub.SetHAInterval(s.ha.IntervalS * 1000)
 	p.setStatus("connected", "")
+	s.since = time.Now()
 
 	every := time.NewTicker(time.Duration(s.ha.IntervalS) * time.Second)
 	defer every.Stop()
@@ -236,9 +442,9 @@ func (s *live) run() (ending, error) {
 	for {
 		select {
 		case <-s.ctx.Done():
-			return endQuit, s.ctx.Err()
+			return result{end: endQuit}
 		case <-s.conn.Done():
-			return endFailed, s.conn.Err()
+			return result{end: endLost}
 		case <-every.C:
 			if err := s.sendState(); err != nil {
 				return s.fail(err)
@@ -266,11 +472,22 @@ func (s *live) run() (ending, error) {
 			if err := s.discover(); err != nil {
 				return s.fail(err)
 			}
+		case req := <-p.removes:
+			if req.ctx.Err() != nil {
+				continue
+			}
+			return s.remove(req)
 		case <-p.changed:
 			next := p.o.Hub.Config().HA
+			if next.Enabled && next.Prefix != s.ha.Prefix {
+				// HA watches one prefix: a config left under the old one would never be seen again
+				ctx, cancel := context.WithTimeout(s.ctx, removeWait)
+				s.conn.Publish(ctx, mqtt.Message{Topic: s.t.Config, Retain: true}, 1)
+				cancel()
+			}
 			if !next.Enabled || !sameSession(s.ha, next) {
 				s.goodbye()
-				return endSettings, nil
+				return result{end: endSettings}
 			}
 			if next.IntervalS != s.ha.IntervalS {
 				s.ha.IntervalS = next.IntervalS
@@ -288,9 +505,36 @@ func (s *live) run() (ending, error) {
 				}
 				s.birth = time.NewTimer(p.birthDelay())
 			}
+			if m.Topic == s.t.Config && len(m.Payload) == 0 {
+				// the app never empties its config in a session it goes on with: HA deleted the device
+				if p.o.SwitchOff != nil {
+					go func() {
+						if err := p.o.SwitchOff(); err != nil {
+							p.log.Printf("home assistant: switching off after a deletion in HA: %v", err)
+						}
+					}()
+				}
+				s.goodbye()
+				return result{end: endDeleted}
+			}
 			// a non-empty config on its own topic is the app's own echo
 		}
 	}
+}
+
+// remove serves a Remove in the session.
+func (s *live) remove(req removeRequest) result {
+	ctx, cancel := removeCtx(s.ctx, req.ctx)
+	defer cancel()
+	err := emptyTopics(ctx, s.conn, s.t)
+	s.conn.Disconnect()
+	if err != nil {
+		req.reply <- fmt.Errorf("can't reach %s", addrOf(s.ha))
+		return s.fail(err)
+	}
+	s.p.setStatus("off", "")
+	req.reply <- nil
+	return result{end: endRemoved}
 }
 
 // timerC is a timer's channel, or nil (never ready) for no timer.
