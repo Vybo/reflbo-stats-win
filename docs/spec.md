@@ -472,6 +472,14 @@ Fixed with Home Assistant (r7, §6a.7): the catalogue resent on any settings cha
 
 Minors from the Home Assistant work (2026-12-10):
 - An edit in progress in the HA section keeps the box ticked when a device deleted in HA switches publishing off (the status line says so); Apply then switches it on again and adds the device back.
+- A QoS 1 publish or subscribe in a session has no deadline: a broker that answers pings but never acknowledges wedges the session (status "connected", nothing sent) until Quit. Mosquitto always acknowledges.
+- `Conn.write` takes its mutex before honouring its ctx, so goodbye's 1 s can wait behind a write stuck on a full send buffer.
+- The stale-refresh race above can untick the HA box for about a second after it was ticked; an edit in that second then saves HA off.
+- The checkbox sends unapplied field edits with it (plan ruling 4): unticking while the host or login is half-typed saves it and drops the password.
+- The page can't clear a saved password, and a password without a login is saved but never sent (MQTT's rule), without a word.
+- Remove while HA is off doesn't check the saved prefix: an empty one reports success while the device stays in HA.
+- The publisher logs nothing about its sessions (connects, refusals, losses).
+- The README and §6a.2 say the sensors come in the list's order; the config's `cmps` is sorted by component id, and HA orders entities itself. The password files cite §6a.4 for rules that are in §6a.6.
 
 ## 13. Licence
 
