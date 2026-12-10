@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"log"
 	"runtime"
 	"time"
@@ -69,7 +68,7 @@ func runTray(a *app.App, ctl *autostart.Control, logger *log.Logger) {
 						systray.SetIcon(iconBytes(state))
 						last = state
 					}
-					systray.SetTooltip(fmt.Sprintf("reflbo-stats · HWiNFO %s · %d board(s)", status, boards))
+					systray.SetTooltip(tooltip(status, boards, a.HA.Status().State))
 					if on, _ := ctl.Autostart(); on != auto.Checked() {
 						if on {
 							auto.Check()
