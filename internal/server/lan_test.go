@@ -420,3 +420,169 @@ func TestAScaleThatOverflowsSendsNullAndKeepsTheBoard(t *testing.T) {
 		t.Fatalf("readings: %+v %+v", a, b)
 	}
 }
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("never: %s", what)
+}
+
+// reads says how many times the source was read since the last call, and starts the count again.
+func (r *rig) reads() int {
+	r.src.mu.Lock()
+	defer r.src.mu.Unlock()
+	n := r.src.n
+	r.src.n = 0
+	return n
+}
+
+// withReadings is the rig's settings with a copy of its readings, so a test can change them without touching
+// the hub's own slice.
+func (r *rig) withReadings(readings []config.Reading) config.Config {
+	next := r.cfg
+	next.Readings = append([]config.Reading{}, readings...)
+	return next
+}
+
+// boardAt connects a board at an interval and waits until the hub has its hello; it never reads after that.
+func (r *rig) boardAt(t *testing.T, ms int) *websocket.Conn {
+	t.Helper()
+	c, _, err := r.dial(t, r.cfg.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.CloseNow() })
+	before := 0
+	for _, b := range r.hub.Boards() {
+		if b.IntervalMS == ms {
+			before++
+		}
+	}
+	send(t, c, map[string]any{"type": "hello", "protocol": 1, "interval_ms": ms})
+	eventually(t, "the hello seen", func() bool {
+		n := 0
+		for _, b := range r.hub.Boards() {
+			if b.IntervalMS == ms {
+				n++
+			}
+		}
+		return n > before
+	})
+	return c
+}
+
+func TestSettingsThatKeepTheCatalogueDontResendIt(t *testing.T) {
+	r := newRig(t)
+	c, _, _ := r.dial(t, r.cfg.Token)
+	defer c.CloseNow()
+	send(t, c, map[string]any{"type": "hello", "protocol": 1, "interval_ms": 250})
+	recvType(t, c, "readings")
+	v := r.hub.ReadingsVersion()
+
+	next := r.withReadings(r.cfg.Readings)
+	next.HA.Host = "broker"
+	r.hub.SetConfig(next)
+	for i := 0; i < 4; i++ {
+		if m := recv(t, c); m.Type != "readings" {
+			t.Fatalf("after an HA change: %s", m.Type)
+		}
+	}
+	if r.hub.ReadingsVersion() != v {
+		t.Fatal("the readings' version moved for an HA change")
+	}
+
+	next = r.withReadings(next.Readings)
+	next.Readings[0].Key = "k:other"
+	r.hub.SetConfig(next)
+	for i := 0; i < 4; i++ {
+		if m := recv(t, c); m.Type == "catalog" {
+			t.Fatal("a new key resent the catalogue")
+		}
+	}
+	if r.hub.ReadingsVersion() != v+1 {
+		t.Fatalf("readings' version %d, want %d", r.hub.ReadingsVersion(), v+1)
+	}
+
+	next = r.withReadings(next.Readings)
+	next.Readings[0].Label = "Load"
+	r.hub.SetConfig(next)
+	if m := recvType(t, c, "catalog"); m.Readings[0].Label != "Load" {
+		t.Fatalf("catalogue: %+v", m.Readings)
+	}
+}
+
+func TestHAsIntervalJoinsTheFastest(t *testing.T) {
+	r := newRig(t)
+	time.Sleep(100 * time.Millisecond)
+	r.reads()
+	r.hub.SetHAInterval(5000)
+	time.Sleep(1200 * time.Millisecond)
+	if n := r.reads(); n < 1 || n > 3 {
+		t.Fatalf("%d reads in 1.2 s with HA at 5 s and no board", n)
+	}
+
+	r.boardAt(t, 10000)
+	r.reads()
+	r.hub.SetHAInterval(1000)
+	time.Sleep(2200 * time.Millisecond)
+	if n := r.reads(); n < 2 {
+		t.Fatalf("%d reads in 2.2 s with HA at 1 s", n)
+	}
+
+	r.hub.SetHAInterval(0)
+	time.Sleep(2200 * time.Millisecond)
+	if n := r.reads(); n > 1 {
+		t.Fatalf("%d reads in 2.2 s with HA off and a 10 s board", n)
+	}
+
+	for i := 0; i < 5; i++ {
+		r.hub.SetHAInterval(0)
+		time.Sleep(200 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := r.reads(); n != 0 {
+		t.Fatalf("%d reads from an unchanged HA interval", n)
+	}
+}
+
+func TestTheLastBoardLeavingWakesTheLoop(t *testing.T) {
+	r := newRig(t)
+	c := r.boardAt(t, 10000)
+	time.Sleep(100 * time.Millisecond)
+	r.reads()
+	c.CloseNow()
+	eventually(t, "the board gone", func() bool { return len(r.hub.Boards()) == 0 })
+	time.Sleep(1500 * time.Millisecond)
+	if n := r.reads(); n < 1 {
+		t.Fatal("no read after the last board left")
+	}
+}
+
+func TestCloseAllClosesTheBoardsAtOnce(t *testing.T) {
+	r := newRig(t)
+	for i := 0; i < 3; i++ {
+		r.boardAt(t, 1000)
+	}
+	start := time.Now()
+	r.hub.CloseAll()
+	if d := time.Since(start); d > 8*time.Second {
+		t.Fatalf("CloseAll took %v", d)
+	}
+}
+
+func TestANewTokenReturnsAtOnce(t *testing.T) {
+	r := newRig(t)
+	r.boardAt(t, 1000)
+	next := r.withReadings(r.cfg.Readings)
+	next.Token = config.NewToken()
+	start := time.Now()
+	r.hub.SetConfig(next)
+	if d := time.Since(start); d > 200*time.Millisecond {
+		t.Fatalf("SetConfig took %v", d)
+	}
+	eventually(t, "the board closed", func() bool { return len(r.hub.Boards()) == 0 })
+}
