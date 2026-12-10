@@ -1,6 +1,6 @@
 # reflbo-stats
 
-A small Windows tray app that serves this PC's sensors, as [HWiNFO](https://www.hwinfo.com) measures them, to [reflbo](https://github.com/Vybo/reflbo) desk displays on your home network. While the PC is on, a reflbo board can show its CPU and GPU load and temperatures, memory and network as numbers, history charts, bars and gauges. When the PC sleeps, the board goes back to its usual dashboards.
+A small Windows tray app that serves this PC's sensors, as [HWiNFO](https://www.hwinfo.com) measures them, to [reflbo](https://github.com/Vybo/reflbo) desk displays on your home network. While the PC is on, a reflbo board can show its CPU and GPU load and temperatures, memory and network as numbers, history charts, bars and gauges. When the PC sleeps, the board goes back to its usual dashboards. It can also publish the same readings to your [Home Assistant](https://www.home-assistant.io), for its dashboards, automations and screens such as [Tessera](https://github.com/MaxGramser/homeassistant_espscreen).
 
 <p><img src="docs/images/settings.png" width="560" alt="The settings page: HWiNFO's state, the readings the boards get with their ids, units, scale and range, and HWiNFO's readings to pick from"></p>
 
@@ -28,6 +28,7 @@ The board looks for the PC at each sync. When it finds it, it can switch to sync
   - **Start with Windows**, which starts the app after you log in (off at first);
   - **Quit**, which tells the boards at once, so they return to their dashboards without waiting.
 - **The icon:** a mark appears while HWiNFO isn't delivering readings, and a dot while a board is connected.
+- **The tooltip:** HWiNFO's state, the number of boards, and Home Assistant's state, for example `HWiNFO ok · 2 board(s) · HA connected`.
 
 ## The readings
 
@@ -41,6 +42,27 @@ Each picked reading has:
 
 Up to 32 readings. The board's PC preset fills its charts and bars from the first ones in the list, so put the ones you want there at the top.
 
+## Home Assistant
+
+The app can publish the picked readings to Home Assistant over MQTT, every 5 seconds by default.
+
+**What you need:** an MQTT broker that HA uses, such as the Mosquitto broker app, with MQTT discovery on in HA's MQTT integration (it is by default).
+
+**A login for this app alone.** Add one in the Mosquitto broker app's Logins. Where your broker has an ACL, limit the login to what it needs, with the device id the page shows (`In Home Assistant: device reflbo-stats-<id>.`):
+
+- write on `homeassistant/device/reflbo-stats-<id>/config` and `reflbo-stats/<id>/#`;
+- read on `homeassistant/device/reflbo-stats-<id>/config` and `homeassistant/status`.
+
+**On the settings page,** under Home Assistant: the broker's address and port (1883), the login and password, how often to send (1–300 s), and the discovery prefix, which must match HA's own (`homeassistant`). Apply, then tick **Publish the readings to Home Assistant over MQTT**. The password is stored for your Windows user only (DPAPI), and the page never shows it again: leave the field empty to keep it. A new broker address, port or login needs the password again. The connection isn't encrypted: the login and the readings travel as plain TCP on your network, as the boards' do.
+
+**What appears in HA:** one device named after the PC, with a sensor per picked reading, in the list's order, and an HWiNFO sensor (a diagnostic) that says `ok`, `not running`, `shm off` or `stale`. The readings are unavailable while the app is off or HWiNFO isn't delivering, and the whole PC shows as unavailable while nobody is logged in to Windows. Units are as the boards show them, so MB and GB are HWiNFO's binary ones, which HA treats as decimal: a converted statistic is about 2.4 % off. Renaming a reading's id or label keeps its entity and its history.
+
+**Long-term statistics:** a unit you change with its scale (MB to GB, W to kW) keeps its statistics when HA knows the unit's class (temperatures, power, voltage, current, frequency, data sizes and rates). Any other unit change stops them until you settle it under Developer tools ▸ Statistics (Repairs lists it).
+
+**HA's database:** HA writes a row whenever a value changes, up to 17 280 a day per reading at 5 s. A longer interval writes fewer; Tessera's graphs need the statistics, so don't exclude the sensors from the recorder.
+
+**To stop:** untick Publish, which leaves the device in HA, unavailable. **Remove from Home Assistant** (a second click confirms) deletes the device and its entities in HA, and switches publishing off; their long-term statistics stay until you delete them under Developer tools ▸ Statistics. Deleting the device in HA itself also switches publishing off here; ticking Publish adds it back.
+
 ## When something isn't right
 
 | The page says | What to do |
@@ -50,6 +72,13 @@ Up to 32 readings. The board's PC preset fills its charts and bars from the firs
 | HWiNFO has stopped updating | HWiNFO is paused, or the free version's 12 hours are up |
 | No board is connected | Check the address, port and token on reflbo's PC page, and that the firewall allows reflbo-stats on private networks |
 | The boards can't reach this PC | Another program holds the LAN port: choose another under App and Apply, then enter it on reflbo's PC page |
+| Can't reach *host*:*port* (Home Assistant) | Check the broker's address and port, and that the broker runs; the app keeps trying |
+| The broker refused the login | Check the login and the password; the app tries again after 5 minutes, or as soon as you Apply a new login or password |
+| The broker refused (code *N*) | See the broker's log; code 2 means it refused the app's client id |
+| The connection was lost, trying again in *N* s | The PC slept or the broker restarted; the app reconnects by itself |
+| The broker refused the subscriptions (check its ACL) | The login needs read on `homeassistant/status` and on its own config topic (above) |
+| Deleted in Home Assistant: switch it on to add it again | The device was deleted in HA, which switched publishing off; tick Publish to add it back |
+| config.json's Home Assistant settings can't be used (…) | The file was edited by hand: check the settings on the page and switch it on again |
 
 The settings and a log live in `%APPDATA%\reflbo-stats\` (`config.json`, `log.txt`). **New token**, under Connection, disconnects every board until it gets the new one.
 
