@@ -37,16 +37,17 @@ type Reading struct {
 }
 
 type Config struct {
-	Schema   int       `json:"schema"`
-	Port     int       `json:"port"`
-	UIPort   int       `json:"ui_port"`
-	Token    string    `json:"token"`
-	Readings []Reading `json:"readings"`
+	Schema   int           `json:"schema"`
+	Port     int           `json:"port"`
+	UIPort   int           `json:"ui_port"`
+	Token    string        `json:"token"`
+	Readings []Reading     `json:"readings"`
+	HA       HomeAssistant `json:"home_assistant"`
 }
 
 // Default is a first start's settings, with a new token.
 func Default() Config {
-	return Config{Schema: Schema, Port: 47123, UIPort: 47124, Token: NewToken(), Readings: []Reading{}}
+	return Config{Schema: Schema, Port: 47123, UIPort: 47124, Token: NewToken(), Readings: []Reading{}, HA: DefaultHA()}
 }
 
 // Path is where the file lives: %APPDATA%\reflbo-stats\config.json on Windows.
@@ -90,7 +91,7 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Default(), err
 	}
-	c := Config{Readings: []Reading{}}
+	c := Config{Readings: []Reading{}, HA: DefaultHA()}
 	if err := json.Unmarshal(data, &c); err != nil {
 		return Default(), fmt.Errorf("%s: %w", filepath.Base(path), err)
 	}
@@ -210,9 +211,9 @@ var unaccented = func() map[rune]rune {
 	return m
 }()
 
-// MakeID makes an id from a label: lower case, accents dropped, other runs of characters as one _, at most
-// 15 characters, then _2, _3 … until it is free in `taken` (spec §5).
-func MakeID(label string, taken map[string]bool) string {
+// Slug is a label made into an id's characters: lower case, accents dropped, other runs of characters as one
+// _ (spec §5); "" when nothing is left.
+func Slug(label string) string {
 	var b strings.Builder
 	under := false
 	for _, r := range label {
@@ -230,7 +231,13 @@ func MakeID(label string, taken map[string]bool) string {
 			under = true
 		}
 	}
-	base := b.String()
+	return b.String()
+}
+
+// MakeID makes an id from a label: its Slug, at most 15 characters, then _2, _3 … until it is free in `taken`
+// (spec §5).
+func MakeID(label string, taken map[string]bool) string {
+	base := Slug(label)
 	if base == "" {
 		base = "reading"
 	}

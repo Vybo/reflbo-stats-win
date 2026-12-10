@@ -169,3 +169,16 @@ func TestNullReadingsAreNone(t *testing.T) {
 		t.Fatalf("null readings: %#v %v", got.Readings, err)
 	}
 }
+
+func TestSlugIsMakeIDWithoutTheCut(t *testing.T) {
+	for in, want := range map[string]string{
+		"DESK-PC":                     "desk_pc",
+		"Počítač-01":                  "pocitac_01",
+		"A Very-Long Computer Name 2": "a_very_long_computer_name_2",
+		"--":                          "",
+	} {
+		if got := Slug(in); got != want {
+			t.Fatalf("Slug(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
