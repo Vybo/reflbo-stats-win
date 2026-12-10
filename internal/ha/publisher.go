@@ -76,6 +76,7 @@ type Publisher struct {
 	refusedWait    time.Duration
 	backoff        mqtt.Backoff
 	quitWait       time.Duration
+	dialTimeout    time.Duration
 }
 
 func New(o Options) *Publisher {
@@ -92,6 +93,7 @@ func New(o Options) *Publisher {
 		refusedWait:    5 * time.Minute,
 		backoff:        mqtt.Backoff{Min: time.Second, Max: time.Minute},
 		quitWait:       time.Second,
+		dialTimeout:    10 * time.Second,
 	}
 }
 
@@ -159,13 +161,15 @@ type result struct {
 // Run keeps the session the settings ask for until ctx ends.
 func (p *Publisher) Run(ctx context.Context) {
 	defer close(p.stopped)
-	held, deleted := false, false // held: off after a deletion or a Remove, until HA is seen off
+	held, deleted := false, false    // held: off after a deletion or a Remove, until HA is seen off
+	var failed *config.HomeAssistant // the settings the last attempt failed with, refused included
 	for ctx.Err() == nil {
 		cfg := p.o.Hub.Config()
 		if !cfg.HA.Enabled {
 			held = false
 		}
 		if !cfg.HA.Enabled || held {
+			failed = nil
 			if deleted {
 				p.setStatus("off", deletedInHA)
 			} else {
@@ -178,7 +182,10 @@ func (p *Publisher) Run(ctx context.Context) {
 			continue
 		}
 		deleted = false
-		r := p.session(ctx, cfg)
+		// A retry of the settings that just failed keeps saying why, rather than "connecting" for a whole dial.
+		retry := failed != nil && sameSession(*failed, cfg.HA)
+		failed = nil
+		r := p.session(ctx, cfg, retry)
 		var d time.Duration
 		var same *config.HomeAssistant
 		switch r.end {
@@ -194,9 +201,9 @@ func (p *Publisher) Run(ctx context.Context) {
 			continue
 		case endRefused:
 			p.setStatus("error", r.msg)
-			d, same = p.refusedWait, &cfg.HA
+			d, same, failed = p.refusedWait, &cfg.HA, &cfg.HA
 		case endFailed:
-			d = p.backoff.Next()
+			d, failed = p.backoff.Next(), &cfg.HA
 			p.setStatus("error", r.msg)
 		case endLost:
 			if r.up >= lostLasting {
@@ -352,12 +359,46 @@ func sameSession(a, b config.HomeAssistant) bool {
 	return a == b
 }
 
-// session is one connection, from the dial to its end.
-func (p *Publisher) session(ctx context.Context, cfg config.Config) result {
+// dial connects with ha's settings. New settings for another session, or none, cut it short (settings true);
+// a Changed it takes that doesn't is handed on, so the session still sees it.
+func (p *Publisher) dial(ctx context.Context, ha config.HomeAssistant, o mqtt.Options) (conn *mqtt.Conn, settings bool,
+	err error) {
+	dialCtx, cancel := context.WithTimeout(ctx, p.dialTimeout)
+	defer cancel()
+	watching, took := make(chan struct{}), false
+	go func() {
+		defer close(watching)
+		for {
+			select {
+			case <-dialCtx.Done():
+				return
+			case <-p.changed:
+				took = true
+				if now := p.o.Hub.Config().HA; !now.Enabled || !sameSession(now, ha) {
+					settings = true
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	conn, err = mqtt.Dial(dialCtx, o)
+	cancel()
+	<-watching
+	if took {
+		p.Changed() // a connected session acts on it; a cut one finds the new settings anyway
+	}
+	return conn, settings, err
+}
+
+// session is one connection, from the dial to its end. A retry keeps the status the last attempt left.
+func (p *Publisher) session(ctx context.Context, cfg config.Config, retry bool) result {
 	ha := cfg.HA
 	t := TopicsFor(ha.Prefix, p.o.DeviceID)
-	p.setStatus("connecting", "")
-	conn, err := mqtt.Dial(ctx, mqtt.Options{
+	if !retry {
+		p.setStatus("connecting", "")
+	}
+	conn, settings, err := p.dial(ctx, ha, mqtt.Options{
 		Addr: addrOf(ha), ClientID: "reflbostats" + p.o.DeviceID,
 		Username: ha.Username, Password: p.password(ha), KeepAlive: keepAlive,
 		Will: &mqtt.Message{Topic: t.Availability, Payload: []byte("offline"), Retain: true},
@@ -367,6 +408,8 @@ func (p *Publisher) session(ctx context.Context, cfg config.Config) result {
 		switch {
 		case ctx.Err() != nil:
 			return result{end: endQuit}
+		case settings:
+			return result{end: endSettings}
 		case errors.As(err, &refused) && refused.Login():
 			return result{end: endRefused, msg: refusedLogin}
 		}

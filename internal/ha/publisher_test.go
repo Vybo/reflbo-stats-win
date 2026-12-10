@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Vybo/reflbo-stats-win/internal/config"
+	"github.com/Vybo/reflbo-stats-win/internal/mqtt"
 	"github.com/Vybo/reflbo-stats-win/internal/mqtt/mqtttest"
 	"github.com/Vybo/reflbo-stats-win/internal/source"
 )
@@ -741,4 +743,100 @@ func TestQuitWithAnUnansweredPublish(t *testing.T) {
 	connected(t, r.p)
 	b.HoldAcks(true)
 	quitWithin(t, r, 1200*time.Millisecond)
+}
+
+// heldProxy forwards to the broker at addr, but holds the broker's side (its CONNACK first) until release.
+func heldProxy(t *testing.T, addr string) (port int, release func()) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { l.Close(); once.Do(func() { close(gate) }) })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				up, err := net.Dial("tcp", addr)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				go io.Copy(up, c)
+				<-gate
+				io.Copy(c, up)
+			}()
+		}
+	}()
+	return l.Addr().(*net.TCPAddr).Port, func() { once.Do(func() { close(gate) }) }
+}
+
+func TestASilentBrokerKeepsSayingCantReach(t *testing.T) {
+	b := mqtttest.Start(t)
+	hub := newHub(b)
+	port := silentPort(t)
+	hub.edit(func(c *config.Config) { c.HA.Port = port })
+	r := newPublisher(t, hub, func(p *Publisher) {
+		p.dialTimeout = 300 * time.Millisecond
+		p.backoff = mqtt.Backoff{Min: 100 * time.Millisecond, Max: 200 * time.Millisecond}
+	})
+	want := fmt.Sprintf("can't reach 127.0.0.1:%d", port)
+	mqtttest.Eventually(t, "can't reach", status(r, "error", want))
+	for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if s := r.p.Status(); s.State != "error" || s.Error != want {
+			t.Fatalf("while retrying the same broker: %+v", s)
+		}
+	}
+}
+
+func TestSwitchingOffCutsADialShort(t *testing.T) {
+	b := mqtttest.Start(t)
+	hub := newHub(b)
+	hub.edit(func(c *config.Config) { c.HA.Port = silentPort(t) })
+	r := newPublisher(t, hub, nil)
+	mqtttest.Eventually(t, "connecting", func() bool { return r.p.Status().State == "connecting" })
+	time.Sleep(200 * time.Millisecond)
+	hub.edit(func(c *config.Config) { c.HA.Enabled = false })
+	r.p.Changed()
+	within(t, time.Second, "off", status(r, "off", ""))
+}
+
+func TestANewBrokerCutsADialShort(t *testing.T) {
+	b := mqtttest.Start(t)
+	hub := newHub(b)
+	hub.edit(func(c *config.Config) { c.HA.Port = silentPort(t) })
+	r := newPublisher(t, hub, nil)
+	mqtttest.Eventually(t, "connecting", func() bool { return r.p.Status().State == "connecting" })
+	time.Sleep(200 * time.Millisecond)
+	hub.edit(func(c *config.Config) { c.HA.Port = b.Port })
+	r.p.Changed()
+	within(t, 1500*time.Millisecond, "connected", func() bool { return r.p.Status().State == "connected" })
+}
+
+func TestAnIntervalChangeDuringADialIsApplied(t *testing.T) {
+	b := mqtttest.Start(t)
+	hub := newHub(b)
+	port, release := heldProxy(t, b.Addr())
+	hub.edit(func(c *config.Config) { c.HA.Port = port })
+	r := newPublisher(t, hub, nil)
+	mqtttest.Eventually(t, "connecting", func() bool { return r.p.Status().State == "connecting" })
+	time.Sleep(200 * time.Millisecond)
+	hub.edit(func(c *config.Config) { c.HA.IntervalS = 20 })
+	r.p.Changed()
+	time.Sleep(200 * time.Millisecond)
+	release()
+	connected(t, r.p)
+	within(t, 3*time.Second, "a config with expire_after 60", func() bool {
+		p, ok := b.Retained(topics.Config)
+		return ok && component(t, p, "k_cpu")["expire_after"] == float64(60)
+	})
+	if hub.interval() != 20000 {
+		t.Fatalf("the hub's HA interval: %d ms", hub.interval())
+	}
 }

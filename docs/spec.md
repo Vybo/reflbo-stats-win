@@ -215,6 +215,7 @@ The prefix is `homeassistant` by default.
   - A refused login (CONNACK 4 or 5) waits 5 min, or until the settings change. The Mosquitto broker app caches logins and ACLs for 5 min anyway.
   - A refused subscription (SUBACK 0x80: an ACL without read on `homeassistant/status` or the app's config topic) ends the session and waits as a refused login does (as built).
   - The wait starts again at 1 s once a connection has stayed up for 60 s (as built).
+  - A retry with the settings that just failed keeps saying why (for example "can't reach `host:port`") while it dials, rather than "connecting" for up to 10 s against a port that never answers. New settings, or switching HA off, cut a dial short; a change that keeps the session (the interval) is applied once it connects (as built, from the final review).
 - **Not in it:** QoS 2, MQTT 5, WebSocket transport, TLS (§6a.8), and commands from HA.
 
 ### 6a.5 Pace
@@ -425,7 +426,7 @@ A reading whose key HWiNFO no longer has (another CPU, a removed drive) stays in
   - the demo source;
   - Home Assistant (§6a.7): MQTT 3.1.1's packets, the client against the fake broker in `internal/mqtt/mqtttest`, the discovery config as a golden file and every row of the unit table, the publisher's session (availability, HWiNFO's state, stubs, a device deleted in HA, Remove, a new prefix, refused logins and subscriptions, reconnects, Quit within 1 s), the page's HA API (the password never comes back, a new broker drops it, two writers at once), and the app end to end against the fake broker.
 - **The page:** Node's test runner against a fake API, as reflbo's page tests run, and screenshots in headless Chrome.
-- **The exe:** cross-compiled, and its size checked: 8 279 552 bytes at r7, 102 912 more than before Home Assistant.
+- **The exe:** cross-compiled, and its size checked: 8 284 160 bytes at r7, 107 520 more than before Home Assistant.
 - **With a board:** the demo source on the Mac serves a real reflbo board, which finds it at a sync and draws it, as reflbo's M7 plan checks.
 - **With a broker:** the demo on the Mac against a local Mosquitto, then the owner's broker and HA (§6a.7).
 - **On the owner's PC:**
