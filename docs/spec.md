@@ -1,7 +1,7 @@
 # reflbo-stats: design spec
 
 - **Date:** 2026-10-19
-- **Status:** As built (r3, after the branch's review); the owner's checks on the PC wait (§10). Home Assistant over MQTT (§6a), designed in r6 and approved by the owner on 2026-12-10, is as built in r7; its checks with the owner's broker and on the PC wait (§6a.7)
+- **Status:** As built (r3, after the branch's review); the owner's checks on the PC wait (§10). Home Assistant over MQTT (§6a), designed in r6 and approved by the owner on 2026-12-10, is as built in r7, and the owner reported its checks (§6a.7) passing on 2026-12-11
 - **Covers:** the Windows tray app that serves a PC's HWiNFO sensors to [reflbo](https://github.com/Vybo/reflbo) boards on the LAN
 - **Related:** reflbo's design spec, `docs/specs/2026-09-25-firmware-design.md` in the reflbo repository: §12a (the protocol and the board's side), decisions D44 and D52 (§1.2), milestone M7 (§18). Where the two disagree on the protocol, reflbo's §12a wins; fix this file.
 
@@ -496,3 +496,4 @@ GPL-3.0-only, as reflbo (its D46, 2026-10-21); versions up to `fef9fa7` stay Apa
 | r5 | 2026-10-21 | The licence: GPL-3.0-only, as reflbo (its D46) (§13) |
 | r6 | 2026-12-10 | Home Assistant over MQTT designed (§6a), from the owner's decisions: discovery to the owner's broker, an in-house client, every 5 s by default; the scope (§2) |
 | r7 | 2026-12-10 | Home Assistant as built on `feat/ha-mqtt` (§6a): the state again after each discovery, a new prefix cleared only while connected, a refused subscription's status and wait, the host check, the page's device id, its checkbox applying at once and the refresh that follows a deleted device; the packages (§3), the page (§7), the tooltip and Quit's order (§8), the config (§9), the tests and the exe's size (§10); three open items fixed and one new (§12) |
+| r8 | 2026-12-11 | Home Assistant: the owner reported its checks passing (§6a.7), and it went to `main` |
