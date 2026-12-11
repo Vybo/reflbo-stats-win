@@ -11,14 +11,15 @@ import (
 	"github.com/Vybo/reflbo-stats-win/internal/hwinfo"
 )
 
-// Status is HWiNFO's state as /v1/info and the status messages name it.
+// Status is HWiNFO's state as /v1/info and the status messages name it; and iCUE's, for the page (spec §4a).
 type Status string
 
 const (
-	OK         Status = "ok"
-	NotRunning Status = "not running"
-	ShmOff     Status = "shm off"
-	Stale      Status = "stale"
+	OK          Status = "ok"
+	NotRunning  Status = "not running"
+	ShmOff      Status = "shm off" // HWiNFO's only
+	Stale       Status = "stale"
+	Unsupported Status = "unsupported" // iCUE's only: its interface isn't the one this app knows
 )
 
 // Stale after three of HWiNFO's polling periods without a new poll, and never under 5 s: its poll time counts
@@ -32,12 +33,12 @@ func staleAfter(periodMS uint32) time.Duration {
 // Item is one reading the source offers, as the settings page lists it.
 type Item struct {
 	Key   string   `json:"key"`
-	Group string   `json:"group"` // HWiNFO's sensor
+	Group string   `json:"group"` // HWiNFO's sensor, or iCUE's device
 	Label string   `json:"label"`
 	Unit  string   `json:"unit"`
 	Type  string   `json:"type"`  // temperature, usage, power …
 	Value *float64 `json:"value"` // nil for what isn't a finite number, which JSON can't carry
-	Min   *float64 `json:"min"`   // HWiNFO's minimum and maximum since it started
+	Min   *float64 `json:"min"`   // HWiNFO's minimum and maximum since it started; iCUE has none
 	Max   *float64 `json:"max"`
 }
 
@@ -49,11 +50,26 @@ func finite(v float64) *float64 {
 	return &v
 }
 
+// State is a source's state and, for the page, why it can't be read.
+type State struct {
+	Status Status `json:"status"`
+	Detail string `json:"detail"`
+}
+
 // Sample is everything the source offers now.
 type Sample struct {
-	Status Status `json:"status"`
+	Status Status `json:"status"`           // HWiNFO's, which the boards and Home Assistant get
 	Detail string `json:"detail,omitempty"` // why, for the page, when HWiNFO can't be read
+	ICUE   State  `json:"icue"`             // iCUE's; its status is "" when the app doesn't read iCUE (the demo)
 	Items  []Item `json:"items"`
+}
+
+// Delivers: the source the key's reading comes from is "ok", so its value counts.
+func (s Sample) Delivers(key string) bool {
+	if FromICUE(key) {
+		return s.ICUE.Status == OK
+	}
+	return s.Status == OK
 }
 
 type Source interface {
@@ -131,11 +147,12 @@ func Catalog(picked []config.Reading) []Entry {
 	return out
 }
 
-// Values: each picked reading scaled and rounded to its decimals; null when the source hasn't it, or isn't "ok".
+// Values: each picked reading scaled and rounded to its decimals; null when its source hasn't it, or isn't "ok":
+// HWiNFO for its readings, iCUE for its own.
 func Values(picked []config.Reading, s Sample) map[string]*float64 {
 	byKey := make(map[string]*float64, len(s.Items))
-	if s.Status == OK {
-		for _, it := range s.Items {
+	for _, it := range s.Items {
+		if s.Delivers(it.Key) {
 			byKey[it.Key] = it.Value
 		}
 	}

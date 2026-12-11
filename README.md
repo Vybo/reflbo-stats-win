@@ -1,6 +1,6 @@
 # reflbo-stats
 
-A small Windows tray app that serves this PC's sensors, as [HWiNFO](https://www.hwinfo.com) measures them, to [reflbo](https://github.com/Vybo/reflbo) desk displays on your home network. While the PC is on, a reflbo board can show its CPU and GPU load and temperatures, memory and network as numbers, history charts, bars and gauges. When the PC sleeps, the board goes back to its usual dashboards. It can also publish the same readings to your [Home Assistant](https://www.home-assistant.io), for its dashboards, automations and screens such as [Tessera](https://github.com/MaxGramser/homeassistant_espscreen).
+A small Windows tray app that serves this PC's sensors, as [HWiNFO](https://www.hwinfo.com) measures them, and Corsair iCUE's too, to [reflbo](https://github.com/Vybo/reflbo) desk displays on your home network. While the PC is on, a reflbo board can show its CPU and GPU load and temperatures, memory and network as numbers, history charts, bars and gauges. When the PC sleeps, the board goes back to its usual dashboards. It can also publish the same readings to your [Home Assistant](https://www.home-assistant.io), for its dashboards, automations and screens such as [Tessera](https://github.com/MaxGramser/homeassistant_espscreen).
 
 <p><img src="docs/images/settings.png" width="560" alt="The settings page: HWiNFO's state, the readings the boards get with their ids, units, scale and range, and HWiNFO's readings to pick from"></p>
 
@@ -9,6 +9,7 @@ A small Windows tray app that serves this PC's sensors, as [HWiNFO](https://www.
 - Windows 10 or 11, 64-bit.
 - **HWiNFO Pro**, running with **Shared Memory Support** on (HWiNFO ▸ Settings ▸ Shared Memory Support). Sensors-only mode is enough. The free HWiNFO switches shared memory off after 12 hours.
 - A reflbo board with firmware M7 or later, on the same network.
+- Optionally **Corsair iCUE**, for the sensors only iCUE reads, such as an iCUE LINK cooler's coolant temperature and pump (below).
 
 ## Install and first start
 
@@ -27,8 +28,8 @@ The board looks for the PC at each sync. When it finds it, it can switch to sync
   - **Open settings**;
   - **Start with Windows**, which starts the app after you log in (off at first);
   - **Quit**, which tells the boards at once, so they return to their dashboards without waiting.
-- **The icon:** a mark appears while HWiNFO isn't delivering readings, and a dot while a board is connected.
-- **The tooltip:** HWiNFO's state, the number of boards, and Home Assistant's state, for example `HWiNFO ok · 2 board(s) · HA connected`.
+- **The icon:** a mark appears while HWiNFO isn't delivering readings (or iCUE, when you picked one of its readings), and a dot while a board is connected.
+- **The tooltip:** HWiNFO's state, iCUE's when you picked one of its readings, the number of boards, and Home Assistant's state, for example `HWiNFO ok · iCUE ok · 2 board(s) · HA connected`.
 
 ## The readings
 
@@ -41,6 +42,15 @@ Each picked reading has:
 - **Min** and **max:** the usual range, where the board's bars, rings and gauges start. A % runs 0–100 unless you change it; leave both empty for an automatic chart.
 
 Up to 32 readings. The board's PC preset fills its charts and bars from the first ones in the list, so put the ones you want there at the top.
+
+## Corsair iCUE
+
+While iCUE runs, its sensors appear on the settings page after HWiNFO's, in groups such as **iCUE: LINK System Hub** (an iCUE LINK cooler's coolant temperature and pump, the QX fans' temperatures and speeds), **iCUE: CPU** and **iCUE: GPU**. Pick them as you pick HWiNFO's; their names are the ones iCUE shows, including your renames. The app needs no administrator rights and nothing set up in it; iCUE's own SDK setting (iCUE ▸ Settings ▸ SDK) may need to be on.
+
+- The app reads iCUE's sensors and nothing else: it never changes a profile, lighting or a fan curve.
+- It reads them through the interface iCUE's own Stream Deck plugin uses, which Corsair doesn't document. An iCUE update may change it; the page then says the interface is unknown to the app, and HWiNFO's readings go on as before.
+- An iCUE reading is empty while iCUE isn't running, and so are its board values and its sensor in Home Assistant (unknown there), whatever HWiNFO's state. HWiNFO not running doesn't affect it.
+- iCUE's temperatures come in whole degrees; set a reading's decimals to 0 if you like.
 
 ## Home Assistant
 
@@ -70,6 +80,9 @@ The app can publish the picked readings to Home Assistant over MQTT, every 5 sec
 | HWiNFO isn't running | Start HWiNFO with Shared Memory Support on |
 | Shared Memory Support is off | Turn it on in HWiNFO's Settings |
 | HWiNFO has stopped updating | HWiNFO is paused, or the free version's 12 hours are up |
+| iCUE isn't running | Start iCUE, if you want its readings; the app finds it within seconds. If iCUE is running, turn on its SDK setting (iCUE ▸ Settings ▸ SDK) |
+| iCUE has stopped answering | iCUE is busy or hung; the app connects again by itself |
+| This iCUE's interface is unknown to this app (…) | An iCUE update changed what the app reads; HWiNFO's readings go on. A newer reflbo-stats is needed for iCUE's |
 | No board is connected | Check the address, port and token on reflbo's PC page, and that the firewall allows reflbo-stats on private networks |
 | The boards can't reach this PC | Another program holds the LAN port: choose another under App and Apply, then enter it on reflbo's PC page |
 | Can't reach *host*:*port* (Home Assistant) | Check the broker's address and port, and that the broker runs; the app keeps trying |
@@ -89,6 +102,7 @@ go test ./... && node --test test/web/app.test.mjs   # on any system
 go run ./cmd/reflbo-stats -demo -no-tray             # a plausible PC, served on this machine
 scripts/build.sh                                     # dist/reflbo-stats.exe, cross-compiled
 reflbo-stats.exe -dump hwinfo.bin                    # on the PC: HWiNFO's shared memory for the tests (log.txt says how it went)
+ICUE_LIVE=1 go test ./internal/icue -run Live -v     # on a PC with iCUE: reads its sensors for a few seconds
 ```
 
 [AGENTS.md](AGENTS.md) has the details; [docs/spec.md](docs/spec.md) the design. The protocol is reflbo's: its design spec, §12a.

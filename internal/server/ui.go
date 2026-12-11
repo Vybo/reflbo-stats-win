@@ -144,6 +144,7 @@ func (u *UI) snapshot() map[string]any {
 	}
 	return map[string]any{
 		"hwinfo": map[string]any{"status": sample.Status, "detail": sample.Detail},
+		"icue":   sample.ICUE, // status "" when the app doesn't read iCUE
 		"items":  items,
 		"picked": cfg.Readings,
 		"boards": u.Hub.Boards(),
@@ -222,7 +223,7 @@ func (f *scaleField) UnmarshalJSON(b []byte) error {
 	return json.Unmarshal(b, &f.v)
 }
 
-// withDefaults fills what a newly ticked reading leaves out from what HWiNFO says of it (spec §5).
+// withDefaults fills what a newly ticked reading leaves out from what HWiNFO, or iCUE, says of it (spec §5).
 func withDefaults(in incoming, item *source.Item, taken map[string]bool) config.Reading {
 	r := in.Reading
 	if in.Decimals != nil {

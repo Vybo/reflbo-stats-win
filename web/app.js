@@ -12,6 +12,14 @@ const HWINFO = {
   stale: ['warn', 'HWiNFO has stopped updating its readings.'],
 };
 
+/* iCUE's (spec §4a): its readings come in beside HWiNFO's while it runs. No status: the app doesn't read iCUE. */
+const ICUE = {
+  ok: ['ok', 'iCUE is running, and its readings come in.'],
+  'not running': ['muted', 'iCUE isn\'t running. Its readings come in while it runs. If it is running, its SDK setting (iCUE ▸ Settings ▸ SDK) may be off.'],
+  stale: ['warn', 'iCUE has stopped answering. The app connects to it again by itself.'],
+  unsupported: ['bad', 'This iCUE\'s interface is unknown to this app.'],
+};
+
 let state = null;      // the last /api/state
 let picked = [];       // the editor's copy of the picked readings
 let dirty = false;     // picked differs from the saved list
@@ -81,10 +89,19 @@ function showScale(scale) {
 
 function itemByKey(key) { return state.items.find((it) => it.key === key); }
 
-/* What a board gets for a picked reading: HWiNFO's value scaled, at its decimals. */
+function fromICUE(key) { return key.startsWith('icue:'); }
+
+function readsICUE() { return Boolean(state.icue && state.icue.status); }
+
+/* The source a reading comes from delivers: HWiNFO for its own, iCUE for its. */
+function delivers(key) {
+  return (fromICUE(key) ? (state.icue || {}).status : state.hwinfo.status) === 'ok';
+}
+
+/* What a board gets for a picked reading: its source's value scaled, at its decimals. */
 function boardValue(r) {
   const it = itemByKey(r.key);
-  if (!it || state.hwinfo.status !== 'ok') return '—';
+  if (!it || !delivers(r.key) || it.value === null || it.value === undefined) return '—'; // null * 1 would be 0
   return `${number(it.value * (r.scale || 1), r.decimals)} ${r.unit || it.unit}`.trim();
 }
 
@@ -135,6 +152,14 @@ function hwinfoSection() {
     state.hwinfo.detail ? h('p', { class: 'error', text: state.hwinfo.detail }) : h('p', { text }));
 }
 
+function icueSection() {
+  if (!readsICUE()) return h('section', { hidden: true });
+  const [cls, text] = ICUE[state.icue.status] || ['bad', state.icue.status];
+  return h('section', {}, h('h2', { text: 'iCUE' }),
+    state.icue.detail ? h('p', { class: 'error', text: state.icue.detail })
+      : h('p', { class: cls === 'muted' ? 'muted' : null, text }));
+}
+
 function field(r, name, kind, attrs = {}, after = null) {
   const value = r[name] === undefined || r[name] === null ? '' : name === 'scale' ? showScale(r[name]) : r[name];
   return h('input', { type: kind, value: String(value), 'aria-label': name, ...attrs, oninput: (ev) => {
@@ -174,7 +199,7 @@ function pickedRows() {
     return h('tr', {},
       h('td', {}, r.id ? field(r, 'id', 'text', { maxlength: 15 }) : h('span', { class: 'muted', text: '(on save)' })),
       h('td', {}, field(r, 'label', 'text', { maxlength: 23, placeholder: it ? it.label : '' }),
-        it ? null : h('div', { class: 'error', text: 'Not in HWiNFO now' })),
+        it ? null : h('div', { class: 'error', text: `Not in ${fromICUE(r.key) ? 'iCUE' : 'HWiNFO'} now` })),
       h('td', {}, field(r, 'unit', 'text', { maxlength: 7, placeholder: it ? it.unit : '' }, syncDecimals)),
       h('td', {}, field(r, 'scale', 'text', { placeholder: '1' })),
       h('td', {}, decimals),
@@ -263,7 +288,7 @@ function renderSensorList() {
 function renderSensors() {
   parts.sensorList = h('div', {});
   fill(parts.sensors,
-    h('h2', { text: 'HWiNFO\'s readings' }),
+    h('h2', { text: readsICUE() ? 'HWiNFO\'s and iCUE\'s readings' : 'HWiNFO\'s readings' }),
     h('input', { type: 'text', placeholder: 'Search', value: filter, 'aria-label': 'search', oninput: (ev) => {
       filter = ev.target.value;
       renderSensorList();
@@ -391,7 +416,8 @@ function haBody() {
 
 async function haSend(method, path, body) {
   try {
-    state = await api(method, path, body);
+    // only HA's part: the rest stays as drawn, so the next refresh sees what changed since and redraws it
+    state.home_assistant = (await api(method, path, body)).home_assistant;
     haCopy();
     haMessage = null;
   } catch (e) {
@@ -455,17 +481,19 @@ function render() {
   renderPill();
   shown.clear();
   parts.hwinfo = hwinfoSection();
+  parts.icue = icueSection();
   parts.picked = h('section', {});
   parts.sensors = h('section', {});
   parts.boards = boardsSection();
   parts.ha = haSection();
   renderPicked();
   renderSensors();
-  fill(document.getElementById('app'), parts.hwinfo, parts.picked, parts.sensors, parts.boards,
+  fill(document.getElementById('app'), parts.hwinfo, parts.icue, parts.picked, parts.sensors, parts.boards,
     connectionSection(), parts.ha, appSection());
 }
 
-/* The live refresh: the values, HWiNFO's state and the boards; the editor and the search stay as they are. */
+/* The live refresh: the values, HWiNFO's and iCUE's states and the boards; the editor and the search stay as they
+ * are. */
 async function refresh() {
   let next;
   try {
@@ -476,6 +504,7 @@ async function refresh() {
   }
   const savedChanged = JSON.stringify(next.picked) !== JSON.stringify(state.picked);
   const sensorsChanged = next.hwinfo.status !== state.hwinfo.status
+    || (next.icue || {}).status !== (state.icue || {}).status
     || JSON.stringify(next.items.map((it) => it.key)) !== JSON.stringify(state.items.map((it) => it.key));
   const haChanged = haSaved(next.home_assistant) !== haSaved(state.home_assistant);
   state = next;
@@ -496,15 +525,21 @@ async function refresh() {
   const hw = hwinfoSection();
   parts.hwinfo.replaceWith(hw);
   parts.hwinfo = hw;
+  const ic = icueSection();
+  parts.icue.replaceWith(ic);
+  parts.icue = ic;
   const boards = boardsSection();
   parts.boards.replaceWith(boards);
   parts.boards = boards;
-  for (const it of state.items) {
-    for (const el of shown.get(it.key) || []) {
-      el.textContent = el.picked ? boardValue(picked.find((r) => r.key === it.key) || { key: it.key })
-        : `${number(it.value)} ${it.unit}`.trim();
+  // every value shown, including a picked reading's whose sensor has gone while the editor kept its rows
+  const byKey = new Map(state.items.map((it) => [it.key, it]));
+  shown.forEach((els, key) => {
+    const it = byKey.get(key);
+    for (const el of els) {
+      el.textContent = el.picked ? boardValue(picked.find((r) => r.key === key) || { key })
+        : it ? `${number(it.value)} ${it.unit}`.trim() : '—';
     }
-  }
+  });
 }
 
 async function start() {

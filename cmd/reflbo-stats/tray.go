@@ -10,7 +10,6 @@ import (
 	"github.com/Vybo/reflbo-stats-win/internal/app"
 	"github.com/Vybo/reflbo-stats-win/internal/autostart"
 	"github.com/Vybo/reflbo-stats-win/internal/icon"
-	"github.com/Vybo/reflbo-stats-win/internal/source"
 )
 
 func iconBytes(s icon.State) []byte {
@@ -55,11 +54,12 @@ func runTray(a *app.App, ctl *autostart.Control, logger *log.Logger) {
 				case <-a.Done():
 					systray.Quit()
 					return
-				case <-tick.C: // the icon follows HWiNFO and the boards; the tick follows the page's checkbox
-					status, boards := a.Hub.Sample().Status, len(a.Hub.Boards())
+				case <-tick.C: // the icon follows HWiNFO, iCUE and the boards; the tick follows the page's checkbox
+					sample, boards := a.Hub.Sample(), len(a.Hub.Boards())
+					ic := icueState(sample, a.Hub.Config().Readings)
 					state := icon.Normal
 					switch {
-					case status != source.OK:
+					case warning(sample, ic):
 						state = icon.Warning
 					case boards > 0:
 						state = icon.Connected
@@ -68,7 +68,7 @@ func runTray(a *app.App, ctl *autostart.Control, logger *log.Logger) {
 						systray.SetIcon(iconBytes(state))
 						last = state
 					}
-					systray.SetTooltip(tooltip(status, boards, a.HA.Status().State))
+					systray.SetTooltip(tooltip(sample.Status, ic, boards, a.HA.Status().State))
 					if on, _ := ctl.Autostart(); on != auto.Checked() {
 						if on {
 							auto.Check()

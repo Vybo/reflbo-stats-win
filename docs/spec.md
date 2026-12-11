@@ -1,8 +1,8 @@
 # reflbo-stats: design spec
 
 - **Date:** 2026-10-19
-- **Status:** As built (r3, after the branch's review); the owner's checks on the PC wait (§10). Home Assistant over MQTT (§6a), designed in r6 and approved by the owner on 2026-12-10, is as built in r7, and the owner reported its checks (§6a.7) passing on 2026-12-11
-- **Covers:** the Windows tray app that serves a PC's HWiNFO sensors to [reflbo](https://github.com/Vybo/reflbo) boards on the LAN
+- **Status:** As built (r3, after the branch's review); the owner's checks on the PC wait (§10). Home Assistant over MQTT (§6a), designed in r6 and approved by the owner on 2026-12-10, is as built in r7, and the owner reported its checks (§6a.7) passing on 2026-12-11. Corsair iCUE's sensors (§4a) are as built in r9, read live on the owner's PC on 2026-12-11
+- **Covers:** the Windows tray app that serves a PC's HWiNFO sensors, and Corsair iCUE's, to [reflbo](https://github.com/Vybo/reflbo) boards on the LAN
 - **Related:** reflbo's design spec, `docs/specs/2026-09-25-firmware-design.md` in the reflbo repository: §12a (the protocol and the board's side), decisions D44 and D52 (§1.2), milestone M7 (§18). Where the two disagree on the protocol, reflbo's §12a wins; fix this file.
 
 ## 1. Purpose
@@ -21,7 +21,7 @@ Owner decisions (2026-10-19, reflbo D44):
 
 ## 2. Scope
 
-In: one PC, Windows 10 and 11 (x64), HWiNFO Pro 7.x and later; several boards at once; the picked readings published to the owner's Home Assistant over MQTT (r6, §6a); a demo source for tests.
+In: one PC, Windows 10 and 11 (x64), HWiNFO Pro 7.x and later; Corsair iCUE's sensors beside HWiNFO's, read from iCUE's automation pipe (r9, §4a); several boards at once; the picked readings published to the owner's Home Assistant over MQTT (r6, §6a); a demo source for tests.
 
 Out: macOS or Linux as real sources (the demo source builds there, for tests only); HWiNFO's registry interface; other sources (LibreHardwareMonitor, AIDA64); signing the exe; an installer; TLS to the MQTT broker; anything but reading sensors and serving them to boards and Home Assistant.
 
@@ -30,7 +30,8 @@ Out: macOS or Linux as real sources (the demo source builds there, for tests onl
 ```
 cmd/reflbo-stats/   main: flags, the tray, wiring
 internal/hwinfo/    the shared-memory reader: header, sensors, readings, states   [tests on dumps]
-internal/source/    the Source interface; HWiNFO (Windows) and Demo (all builds)
+internal/source/    the Source interface; HWiNFO (Windows), iCUE beside it, and Demo (all builds)
+internal/icue/      iCUE's pipe: QtRO 2.0 in pure Go, the pipe on Windows (§4a)      [tests on a fake iCUE]
 internal/config/    config.json: the picked readings, the token, the ports, auto-start
 internal/server/    the LAN API (/v1/info, /v1/stream) and the settings page's API     [tests with httptest]
 internal/mqtt/      an MQTT 3.1.1 client on the standard library; mqtttest, a fake broker [tests on it]
@@ -61,6 +62,36 @@ testdata/           HWiNFO dumps made with -dump on the owner's PC
 - **Reading it** (as built): under HWiNFO's mutex (`Global\HWiNFO_SM2_MUTEX`, 50 ms at most; an abandoned one counts as taken) when it has one, so a poll in progress isn't read half-written, with the goroutine locked to its OS thread meanwhile, as a Windows mutex belongs to its thread; "shm off" against "not running" by whether an `hwinfo*.exe` process runs.
 - **Numbers:** a value, minimum or maximum that isn't finite (HWiNFO's NaN, an infinity) is no value (`null`), as JSON can't carry it; so is a value a scale overflows.
 
+## 4a. Reading iCUE (r9)
+
+The owner asked for iCUE's sensors on 2026-12-11: Corsair's iCUE LINK devices (an H150i's coolant temperature and pump, the QX fans' temperatures and speeds) aren't in HWiNFO's shared memory on the owner's PC, and iCUE reads them.
+
+- **Where:** the named pipe `\\.\pipe\corsair_automation_sdk`, iCUE's Qt Remote Objects endpoint, which Corsair's own Stream Deck plugin uses. It is undocumented; this section is what iCUE 5.51.42 (Qt 6.9) does. It needs no approval in iCUE and no administrator rights, and other clients stay connected beside the app's. Nothing else gives these readings: iCUE's SDK v4 has no sensor properties, its JSON automation pipe (`…_v2`) no sensor methods, and its widgets' Sensors Data Provider runs only on Corsair's LCD devices, from iCUE 5.54.
+- **The protocol:** QtRO 2.0, worked out from captures of Qt's own replica (PySide6 6.9) talking to iCUE on the owner's PC; no Qt in the app.
+  - A packet is a little-endian `u32` length, a `u16` type and a little-endian QDataStream; GetSensors' list inside it is a big-endian stream of its own.
+  - iCUE sends its handshake (`QtRO 2.0`) and the objects it offers; the client asks for `AutomationSdkIpc` as a dynamic replica (AddObject) and gets its definition: its enums, the Qt namespace's enums it uses (only named; iCUE 5.51 uses none), its gadgets (iCUE's enums among them, as gadgets without properties), signals and methods, in the order Qt 6's `serializeDefinition` writes them.
+  - The client calls `GetSensors()` at once, every 5 s, and whenever iCUE sends a notification (its sensors changed). Each sensor is `{id, name, value}`. In between, iCUE pushes `sensorUpdated(AuSdkSensor)` for each value that changes, a few times a second; a steady value isn't sent again.
+  - The client's two packets are byte for byte what Qt's own replica sends (a test holds them).
+- **Read-only:** `GetSensors()` is the only call. Its index and the signals' come from iCUE's definition, by signature and return type, never by position: the object's other methods switch profiles, lighting, cooling presets and audio devices. Another protocol version, a definition without them, a sensor with other properties, or a packet the client can't read is refused ("unsupported", the reason on the page), and tried again after a minute.
+- **States:**
+  - **ok:** the latest list came in;
+  - **not running:** no pipe, the pipe closed, or iCUE doesn't offer the object (the page says so);
+  - **stale:** the pipe is open, but iCUE hasn't answered for 10 s, or hasn't taken the client's request in that time. Its readings stay listed, without values (on the page too), while the client connects again;
+  - **unsupported:** as above.
+- **A reading:**
+  - its label is iCUE's name for the sensor, which is the owner's where they renamed the device in iCUE;
+  - its group is `iCUE: <device>`, from the vendor and product ids in iCUE's id: a Corsair device by its USB product id (`LINK System Hub` for 0x0C3F, else `Corsair device <the id in hex>`), and the parts iCUE reads through CPUID by numbers of iCUE's own (`Motherboard`, `CPU`, `Memory`, `Memory timings`, `GPU`, `Games`; read from their sensors, not from Corsair). The names alone are ambiguous: a CPU's and a GPU's are both "Load";
+  - its value and unit come from iCUE's text, `<number> <unit>`, with a point for the decimals whatever Windows' locale (`36 °C`, `1800.1 MHz`). `-1` is iCUE's "no value" (`-1 ` for a game's FPS while none runs), and anything that isn't a finite number is none too;
+  - its type comes from its unit (°C a temperature, RPM a fan, …); iCUE has no minimum or maximum.
+- **A reading's key:** `icue:` and 16 hex digits of SHA-256 over iCUE's id for the sensor. iCUE's ids hold the hub's and each device's serial numbers, which so stay out of config.json, Home Assistant's `unique_id` and the page. A key stays the same across iCUE's restarts as long as iCUE's id does.
+- **Beside HWiNFO:** iCUE's readings come after HWiNFO's in the list, and each reading follows its own source: its value is `null` while that source isn't ok, whatever the other's state.
+  - The boards' `status` and `/v1/info` stay HWiNFO's alone: reflbo's protocol (§12a) has one source's state. A board reads an iCUE reading's `null` as it reads HWiNFO's.
+  - Home Assistant: an iCUE reading's availability is the app's alone (§6a.2).
+  - The page shows iCUE's state under HWiNFO's (§7). The tray mentions iCUE only while a picked reading comes from it (§8), so a PC without iCUE never shows it.
+  - The demo reads no iCUE: its state is empty, and the page doesn't mention iCUE.
+- **The pipe** (as built): opened overlapped, so Go's runtime poller reads it while the session writes, and closing it ends a read in progress; with `SECURITY_IDENTIFICATION`, so iCUE's end may learn who the client is but can't act as the user. What arrives on it is untrusted: a packet is at most 4 MiB, every count is checked against the bytes left, a sensor's id, name and value are at most 512, 256 and 64 bytes, control characters are dropped from names and values, text of iCUE's in a reason for "unsupported" is cut to 64 bytes and quoted (a reason is one line of at most 512 bytes, in the log and on the page), and the parsers are fuzzed. Which process serves the pipe isn't checked (§11, §12).
+- **iCUE's licence:** its EULA forbids reverse engineering except to the extent applicable law allows it, naming the EU's directive on the interoperability of software. Whether that covers reading this interface is the owner's question to settle (§11), not this spec's.
+
 ## 5. The picked readings
 
 Each reading the owner ticks gets:
@@ -85,7 +116,7 @@ As built: a newly ticked reading goes to the app with its key alone, and the app
   - The app sends the `catalog`, then `readings` at that interval (clamped to 250 ms–10 s).
   - It sends the `catalog` again after any change on the page, and a `status` when HWiNFO's state changes.
   - It pings every 5 s.
-  - `null` stands for a reading HWiNFO doesn't deliver now (stale, gone, or HWiNFO not running).
+  - `null` stands for a reading its source doesn't deliver now (stale, gone, or HWiNFO, or iCUE for its readings, not running; §4a).
 - **Limits:** frames of at most 8 KB each way; a board that sends more, or JSON deeper than 4 levels, is closed. At most 8 boards at once; a ninth gets 503.
 - **Closing** (as built), with the reason a board sees: "no hello" after 5 s without one, "protocol N", "too deep" and "new token" (policy violation, 1008), a frame over 8 KB (1009), and Quit (going away, 1001).
 - **The source** is read at the fastest interval a connected board asked for, never below 250 ms, and once a second with no board.
@@ -145,6 +176,8 @@ Owner decisions (2026-12-10, reflbo D52):
     - HWiNFO's topic, with `value_template: {{ 'online' if value == 'ok' else 'offline' }}`. HA ignores a payload that matches neither `online` nor `offline`, so without the template `stale` would leave the readings available.
 
     So a reading is unavailable while the app is off or HWiNFO doesn't deliver. It is unknown while HWiNFO runs but no longer has that reading.
+
+    An iCUE reading (§4a, as built in r9) has the app's availability topic alone, so HWiNFO's state doesn't touch it; it is unknown while iCUE doesn't deliver.
   - `expire_after`: 3 × the interval, and at least 30 s.
   - None of these:
     - `json_attributes_topic`: on the shared state topic, attributes would change whenever any reading changed, which means a write for every sensor at almost every interval;
@@ -367,7 +400,8 @@ Home Assistant
 - **Where:** `http://127.0.0.1:47124/`, on the loopback interface only, so no one on the LAN can change it. The tray opens it in the default browser.
 - **Sections:**
   - **HWiNFO:** its state with what to do: start HWiNFO, turn on Shared Memory Support, or see the header's version.
-  - **Readings:** a search box and HWiNFO's sensors as groups, each reading with its live value and a tick. A ticked reading shows its id, label, unit, scale, decimals, min and max, and can move up or down. A save applies at once and sends the boards the new catalogue.
+  - **iCUE** (§4a, r9): its state, or why it can't be read; the section is there only when the app reads iCUE (not in the demo).
+  - **Readings:** a search box and HWiNFO's sensors, then iCUE's, as groups, each reading with its live value and a tick. A ticked reading shows its id, label, unit, scale, decimals, min and max, and can move up or down. A save applies at once and sends the boards the new catalogue.
   - **Boards:** each connected board's address, interval and connection time.
   - **Connection:**
     - the PC's address(es) and port, to enter on reflbo's PC page;
@@ -389,11 +423,11 @@ Home Assistant
   - **Open settings**;
   - **Start with Windows**, ticked when on;
   - **Quit**, which closes the boards' connections cleanly, so they end their sessions at once rather than after 15 s. As built, it shuts the LAN port first, so no board comes in while the others leave; then it closes the boards and tells Home Assistant `offline` at the same time; then it closes the settings page.
-- **Icon:** shows the state: normal, a warning mark while HWiNFO isn't "ok", and a dot while a board is connected.
+- **Icon:** shows the state: normal, a warning mark while HWiNFO isn't "ok" (or iCUE, while a picked reading comes from it; r9), and a dot while a board is connected.
 - **Auto-start:** off by default. When on, it is the per-user Run key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) with the exe's path, so no administrator rights are needed. Turning it off removes the key.
 - **One instance:** a second start opens the first one's page and exits. As built, the settings page's port tells: a second app can't listen on it.
 - **The first start**, with no reading picked, opens the settings page.
-- **The tooltip** reads HWiNFO's state, the number of boards and Home Assistant's state word, `reflbo-stats · HWiNFO ok · 2 board(s) · HA connected`, cut at a character to 127 UTF-16 units; the menu's Start with Windows follows the page's checkbox within 2 s.
+- **The tooltip** reads HWiNFO's state, the number of boards and Home Assistant's state word, `reflbo-stats · HWiNFO ok · 2 board(s) · HA connected`, cut at a character to 127 UTF-16 units; the menu's Start with Windows follows the page's checkbox within 2 s. While a picked reading comes from iCUE, iCUE's state follows HWiNFO's: `reflbo-stats · HWiNFO ok · iCUE ok · 2 board(s) · HA connected` (r9).
 
 ## 9. Configuration
 
@@ -415,7 +449,7 @@ Home Assistant
 
 The `home_assistant` section is optional (§6a.6): an older file without it gets HA off with its defaults, and a section that can't be used switches HA off without failing the load. Its password is sealed with DPAPI for the Windows user; a config.json with one never goes into git.
 
-A reading whose key HWiNFO no longer has (another CPU, a removed drive) stays in the list, marked missing, and is sent as `null`. Auto-start lives in the Run key, not in the file. A missing or broken file and `.bak` give the defaults, written at once. The log is `log.txt` beside it, started afresh past 1 MB; the exe has no console.
+A reading whose key HWiNFO no longer has (another CPU, a removed drive) stays in the list, marked missing, and is sent as `null`; so does an iCUE reading (`"key": "icue:…"`, §4a) while iCUE doesn't list it. Auto-start lives in the Run key, not in the file. A missing or broken file and `.bak` give the defaults, written at once. The log is `log.txt` beside it, started afresh past 1 MB; the exe has no console.
 
 ## 10. Tests and checks
 
@@ -424,9 +458,11 @@ A reading whose key HWiNFO no longer has (another CPU, a removed drive) stays in
   - the server (401, `/v1/info`, the stream's catalogue, readings, intervals, `null`s, limits, 8 boards, Quit's close);
   - the config file (atomic write, `.bak`, ids);
   - the demo source;
+  - iCUE (§4a): the client's packets against Qt's own, a session against a fake iCUE (the list, pushes, a notification, only GetSensors ever invoked), the indices found by name in a reordered definition (each moved to a number the others don't have), a definition naming Qt's enums, each refused interface, a reason kept to one short line whatever iCUE sends, stale (no answer, or a pipe iCUE stops reading), a closed pipe and a reconnect, every cut of a reply refused, the parsers fuzzed, values and groups; the source's keys, a stale iCUE's readings without values, and each reading following its own source; HA's availability for an iCUE reading; the page API's iCUE state, and its defaults for a picked iCUE reading; the tray's tooltip;
   - Home Assistant (§6a.7): MQTT 3.1.1's packets, the client against the fake broker in `internal/mqtt/mqtttest`, the discovery config as a golden file and every row of the unit table, the publisher's session (availability, HWiNFO's state, stubs, a device deleted in HA, Remove, a new prefix, refused logins and subscriptions, reconnects, Quit within 1 s), the page's HA API (the password never comes back, a new broker drops it, two writers at once), and the app end to end against the fake broker.
-- **The page:** Node's test runner against a fake API, as reflbo's page tests run, and screenshots in headless Chrome.
-- **The exe:** cross-compiled, and its size checked: 8 284 160 bytes at r7, 107 520 more than before Home Assistant.
+- **The page:** Node's test runner against a fake API, as reflbo's page tests run, and screenshots in headless Chrome. iCUE (r9): its section in each state, its readings' values following iCUE, a picked reading without a value, and a picked reading whose sensor goes while the editor has changes or while Home Assistant's Apply is answered.
+- **The exe:** cross-compiled, and its size checked: 8 284 160 bytes at r7, 107 520 more than before Home Assistant. iCUE (r9) adds 61 440 (8 302 592 → 8 364 032 bytes with Go 1.27.5, `-trimpath -ldflags "-H windowsgui -s -w"`).
+- **iCUE on the owner's PC** (r9, 2026-12-11, iCUE 5.51.42): `ICUE_LIVE=1 go test ./internal/icue -run Live -v` read its 45 sensors, with pushed values changing; the app's sources, hub and page API, wired as the app wires them, served them beside HWiNFO's, and a picked coolant temperature and pump speed reached the boards' values. iCUE kept running throughout. Still to check there: the tray's tooltip and icon with an iCUE reading picked, and iCUE quitting and starting again while the app runs.
 - **With a board:** the demo source on the Mac serves a real reflbo board, which finds it at a sync and draws it, as reflbo's M7 plan checks.
 - **With a broker:** the demo on the Mac against a local Mosquitto, then the owner's broker and HA (§6a.7).
 - **On the owner's PC:**
@@ -445,6 +481,9 @@ A reading whose key HWiNFO no longer has (another CPU, a removed drive) stays in
 | The unsigned exe trips SmartScreen; an antivirus may flag an exe that reads another process's shared memory | Warn in the README; build reproducibly from the source |
 | The token travels in plain HTTP on the LAN | LAN only; New token on the page |
 | A port is taken | The LAN port: the page and the log say which, and another opens at once; the settings page's: a second copy takes it for the first one running, and it is set in config.json |
+| iCUE changes its undocumented interface in an update (§4a) | The definition is read by name and checked; anything else is refused, named on the page and in the log, and HWiNFO's readings go on. A new iCUE's interface then needs this app's update |
+| Another local program creates iCUE's pipe first and feeds the app (pipe squatting) | It can make up iCUE's readings and their names, which reach the page, the boards and Home Assistant, and a reason for "unsupported", cut and quoted; it learns which user the app runs as (identification level), but can't act as them. The client calls nothing else and parses with bounds. The pipe's server process isn't checked (§12) |
+| iCUE's EULA (reverse engineering) | Its exception defers to applicable law, naming the EU's directive on the interoperability of software, whose exceptions have conditions. Whether they cover this is the owner's to settle, with legal advice if needed. No code or binary of iCUE's is copied or shipped; the tests hold its interface's method signatures, as a client must know them |
 
 ## 12. Open items
 
@@ -481,6 +520,15 @@ Minors from the Home Assistant work (2026-12-10):
 - The publisher logs nothing about its sessions (connects, refusals, losses).
 - The README and §6a.2 say the sensors come in the list's order; the config's `cmps` is sorted by component id, and HA orders entities itself. The password files cite §6a.4 for rules that are in §6a.6.
 
+Open with iCUE (r9, 2026-12-11):
+- Whether iCUE's pipe needs iCUE's SDK setting on is untested; it was never switched for the checks. The page's "not running" and the README say it may need to be on, from the Stream Deck plugin's own error text.
+- The pipe's server process isn't checked. Comparing its user with the app's (`GetNamedPipeServerProcessId`, its token) would keep out another user's squat, but which process serves iCUE's pipe, and as whom, hasn't been looked at: iCUE itself as the owner, or a service of Corsair's.
+- The CPUID groups' names (`Motherboard`, `CPU`, …) are read from their sensors on one PC; another PC's parts may get numbers the table doesn't know (`iCUE: other`).
+- `-1` is "no value" whatever the unit; no sensor iCUE has reads -1 otherwise, but nothing in iCUE says so.
+- A label's default is iCUE's name cut to 23 bytes: `iCUE LINK H150i RGB: Coolant Temp` becomes `iCUE LINK H150i RGB: Co` until the owner edits it.
+- iCUE's temperatures come in whole degrees, but a °C reading gets 1 decimal by default, as HWiNFO's do.
+- The page's refresh doesn't redraw the sensors' heading, so it changes only at a full redraw; iCUE's state is either always empty (the demo) or never, so this can't show.
+
 ## 13. Licence
 
 GPL-3.0-only, as reflbo (its D46, 2026-10-21); versions up to `fef9fa7` stay Apache-2.0. The dependencies keep their own licences (§3, `NOTICE`). hwinfo-streamdeck (GPL-3.0) is a reference for what HWiNFO offers, never a source of code.
@@ -497,3 +545,4 @@ GPL-3.0-only, as reflbo (its D46, 2026-10-21); versions up to `fef9fa7` stay Apa
 | r6 | 2026-12-10 | Home Assistant over MQTT designed (§6a), from the owner's decisions: discovery to the owner's broker, an in-house client, every 5 s by default; the scope (§2) |
 | r7 | 2026-12-10 | Home Assistant as built on `feat/ha-mqtt` (§6a): the state again after each discovery, a new prefix cleared only while connected, a refused subscription's status and wait, the host check, the page's device id, its checkbox applying at once and the refresh that follows a deleted device; the packages (§3), the page (§7), the tooltip and Quit's order (§8), the config (§9), the tests and the exe's size (§10); three open items fixed and one new (§12) |
 | r8 | 2026-12-11 | Home Assistant: the owner reported its checks passing (§6a.7), and it went to `main` |
+| r9 | 2026-12-11 | Corsair iCUE's sensors, as built (§4a): its automation pipe read-only, its readings beside HWiNFO's with keys and a state of their own; the scope (§2), the packages (§3), `null`s (§6), HA's availability (§6a.2), the page (§7), the tray (§8), the config (§9), the tests and the live read (§10), the risks (§11) and the open items (§12) |

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 
 	"github.com/Vybo/reflbo-stats-win/internal/config"
+	"github.com/Vybo/reflbo-stats-win/internal/source"
 )
 
 const RepoURL = "https://github.com/Vybo/reflbo-stats-win"
@@ -139,6 +140,7 @@ func Discovery(d Device, t Topics, picked []config.Reading, intervalS int, befor
 		{Topic: t.Availability},
 		{Topic: t.HWiNFO, ValueTemplate: "{{ 'online' if value == 'ok' else 'offline' }}"},
 	}
+	appOnly := []availability{{Topic: t.Availability}} // iCUE's readings don't follow HWiNFO (spec §4a)
 	cmps := map[string]any{
 		hwinfoID: hwinfoSensor{
 			Platform: "sensor", Name: "HWiNFO", UniqueID: uid + "-hwinfo",
@@ -158,11 +160,15 @@ func Discovery(d Device, t Topics, picked []config.Reading, intervalS int, befor
 			label = r.ID
 		}
 		unit, class := UnitAndClass(r.Unit)
+		avail := both
+		if source.FromICUE(r.Key) {
+			avail = appOnly
+		}
 		cmps[id] = sensor{
 			Platform: "sensor", Name: label, UniqueID: uid + "-" + r.Key,
 			DefaultEntityID: "sensor." + entityBase + "_" + r.ID, StateTopic: t.State,
 			ValueTemplate: "{{ value_json['" + r.ID + "'] }}", Unit: unit, DeviceClass: class,
-			StateClass: "measurement", Precision: r.Decimals, Availability: both, AvailabilityMode: "all",
+			StateClass: "measurement", Precision: r.Decimals, Availability: avail, AvailabilityMode: "all",
 			ExpireAfter: max(30, 3*intervalS),
 		}
 		now[id] = true
