@@ -154,6 +154,21 @@ func TestKeysBecomeComponentIDsAndAKeyPickedTwiceIsSkipped(t *testing.T) {
 	}
 }
 
+// An iCUE reading's availability is the app's alone: HWiNFO not running mustn't make it unavailable (spec §4a).
+func TestAnICUEReadingDoesntFollowHWiNFO(t *testing.T) {
+	coolant := config.Reading{Key: "icue:0123456789abcdef", ID: "coolant", Label: "Coolant", Unit: "°C", Scale: 1}
+	topics := TopicsFor("homeassistant", desk.ID)
+	payload, _ := Discovery(desk, topics, []config.Reading{cpuLoad, coolant}, 5, nil)
+	c := cmps(t, payload)
+	want := []any{map[string]any{"topic": topics.Availability}}
+	if got := c["icue_0123456789abcdef"].(map[string]any)["availability"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("iCUE's availability: %v", got)
+	}
+	if got := c["demo_cpu_load"].(map[string]any)["availability"].([]any); len(got) != 2 {
+		t.Fatalf("HWiNFO's availability: %v", got)
+	}
+}
+
 func TestExpireAfter(t *testing.T) {
 	for interval, want := range map[int]float64{1: 30, 5: 30, 10: 30, 11: 33, 300: 900} {
 		payload, _ := Discovery(desk, TopicsFor("homeassistant", desk.ID), []config.Reading{cpuLoad}, interval, nil)

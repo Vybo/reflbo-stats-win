@@ -126,6 +126,29 @@ func TestTheStateHasEverythingThePageShows(t *testing.T) {
 	}
 }
 
+func TestICUEsStateAndReadingsReachThePage(t *testing.T) {
+	r := newUIRig(t)
+	if _, st := r.do(t, "GET", "/api/state", ""); st["icue"].(map[string]any)["status"] != "" {
+		t.Fatalf("without iCUE: %v", st["icue"])
+	}
+	src := r.hub.src.(*fakeSource)
+	s := src.Sample()
+	s.ICUE = source.State{Status: source.OK}
+	s.Items = append(s.Items, source.Item{Key: "icue:0123456789abcdef", Group: "iCUE: LINK System Hub",
+		Label: "iCUE LINK H150i RGB: Coolant Temp", Unit: "°C", Type: "temperature", Value: num(33)})
+	src.set(s)
+	r.hub.nudge()
+	time.Sleep(50 * time.Millisecond)
+	code, st := r.do(t, "PUT", "/api/readings", `[{"key":"icue:0123456789abcdef"}]`)
+	if code != 200 || st["icue"].(map[string]any)["status"] != "ok" {
+		t.Fatalf("%d %v", code, st)
+	}
+	got := r.hub.Config().Readings[0]
+	if got.Label != "iCUE LINK H150i RGB: Co" || got.Unit != "°C" || got.ID != "icue_link_h150i" || got.Decimals != 1 {
+		t.Fatalf("defaults %+v", got)
+	}
+}
+
 func TestTheStaticPageIsServed(t *testing.T) {
 	r := newUIRig(t)
 	res, err := http.Get(r.srv.URL + "/")

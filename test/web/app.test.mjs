@@ -537,3 +537,86 @@ test('another section\'s redraw keeps the Home Assistant edits', async () => {
   await button(p.root, 'New token').click();
   assert.equal(input(section(p.root, 'Home Assistant'), 'broker').value, 'mine.lan');
 });
+
+/* ---- iCUE (spec §4a) ---- */
+
+function withICUE() {
+  const s = baseState();
+  s.icue = { status: 'ok', detail: '' };
+  s.items.push({ key: 'icue:0123456789abcdef', group: 'iCUE: LINK System Hub', label: 'iCUE LINK H150i RGB: Coolant Temp',
+                 unit: '°C', type: 'temperature', value: 33 });
+  s.picked.push({ key: 'icue:0123456789abcdef', id: 'coolant', label: 'Coolant', unit: '°C', scale: 1, decimals: 1 });
+  return s;
+}
+
+const liveValues = (root) => all(root, 'td').filter((e) => e.className === 'value').map(text);
+
+test('a page without iCUE doesn\'t mention it', async () => {
+  const p = await open();
+  assert.doesNotMatch(text(p.root), /iCUE/);
+  assert.ok(section(p.root, 'HWiNFO\'s readings'));
+});
+
+test('iCUE\'s section and its readings, whose values follow iCUE rather than HWiNFO', async () => {
+  const s = withICUE();
+  s.hwinfo = { status: 'not running', detail: '' };
+  const p = await open(s);
+  assert.match(text(section(p.root, 'iCUE')), /iCUE is running, and its readings come in\./);
+  assert.match(text(section(p.root, 'HWiNFO\'s and iCUE\'s readings')), /iCUE: LINK System Hub \(1\)/);
+  assert.deepEqual(liveValues(p.root), ['—', '—', '33.0 °C']);
+  assert.equal(checkbox(p.root, 'iCUE LINK H150i RGB: Coolant Temp').checked, true);
+});
+
+test('iCUE\'s other states say so, and its readings go blank while it doesn\'t deliver', async () => {
+  const p = await open(withICUE());
+  for (const [status, detail, said] of [
+    ['stale', '', /iCUE has stopped answering\. The app connects to it again by itself\./],
+    ['not running', '', /iCUE isn't running\. Its readings come in while it runs\./],
+    ['unsupported', 'this iCUE\'s interface is unknown to this app: it has no GetSensors() returning QVector<AuSdkSensor>',
+      /unknown to this app: it has no GetSensors\(\)/],
+  ]) {
+    const next = withICUE();
+    next.icue = { status, detail };
+    if (status !== 'stale') next.items = next.items.filter((it) => !it.key.startsWith('icue:'));
+    p.setState(next);
+    await p.tick();
+    assert.match(text(section(p.root, 'iCUE')), said);
+    assert.deepEqual(liveValues(p.root), ['12 %', '21.3 GB', '—'], status);
+  }
+  assert.match(text(p.root), /Not in iCUE now/);
+  p.setState(withICUE());
+  await p.tick();
+  assert.deepEqual(liveValues(p.root), ['12 %', '21.3 GB', '33.0 °C']);
+  assert.doesNotMatch(text(p.root), /Not in iCUE now/);
+});
+
+test('a picked reading without a value shows none, not 0, as the boards get none', async () => {
+  const s = withICUE();
+  s.items.at(-1).value = null; // iCUE's "-1": a game's FPS while no game runs
+  const p = await open(s);
+  assert.deepEqual(liveValues(p.root), ['12 %', '21.3 GB', '—']);
+});
+
+test('a sensor that goes while Home Assistant\'s Apply is answered leaves the list at the next refresh', async () => {
+  const gone = withICUE();
+  gone.icue = { status: 'not running', detail: '' };
+  gone.items = gone.items.filter((it) => !it.key.startsWith('icue:'));
+  const p = await open(withICUE(), { 'PUT /api/home-assistant': () => reply(200, gone) });
+  await button(section(p.root, 'Home Assistant'), 'Apply').click();
+  p.setState(gone);
+  await p.tick();
+  assert.match(text(p.root), /Not in iCUE now/);
+  assert.ok(!all(p.root, 'label').some((e) => text(e).includes('iCUE LINK H150i RGB: Coolant Temp')));
+});
+
+test('a picked reading whose sensor goes away while the editor has changes goes blank', async () => {
+  const p = await open(withICUE());
+  await type(input(p.root, 'label'), 'CPU');
+  const next = withICUE();
+  next.icue = { status: 'not running', detail: '' };
+  next.items = next.items.filter((it) => !it.key.startsWith('icue:'));
+  p.setState(next);
+  await p.tick();
+  assert.equal(input(p.root, 'label').value, 'CPU');
+  assert.deepEqual(liveValues(p.root), ['12 %', '21.3 GB', '—']);
+});

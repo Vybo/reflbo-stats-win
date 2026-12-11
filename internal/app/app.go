@@ -16,6 +16,7 @@ import (
 
 	"github.com/Vybo/reflbo-stats-win/internal/config"
 	"github.com/Vybo/reflbo-stats-win/internal/ha"
+	"github.com/Vybo/reflbo-stats-win/internal/icue"
 	"github.com/Vybo/reflbo-stats-win/internal/server"
 	"github.com/Vybo/reflbo-stats-win/internal/source"
 )
@@ -25,7 +26,7 @@ var ErrRunning = errors.New("reflbo-stats is already running")
 
 type Options struct {
 	ConfigPath string
-	Demo       bool // the demo source in place of HWiNFO's
+	Demo       bool // the demo source in place of HWiNFO's and iCUE's
 	Version    string
 	Name       string // this PC's name, for /v1/info
 	Control    server.Control
@@ -126,9 +127,11 @@ func Start(ctx context.Context, o Options) (*App, error) {
 		}
 		return nil, err
 	}
-	var src source.Source = source.NewHWiNFO()
-	if o.Demo {
-		src = source.NewDemo(nil)
+	var src source.Source = source.NewDemo(nil)
+	var corsair *icue.Reader // iCUE's sensors beside HWiNFO's (spec §4a)
+	if !o.Demo {
+		corsair = icue.New(logger)
+		src = source.WithICUE{Base: source.NewHWiNFO(), ICUE: corsair}
 	}
 	name := o.Name
 	if name == "" {
@@ -144,6 +147,9 @@ func Start(ctx context.Context, o Options) (*App, error) {
 	ui.HA = a.HA
 	a.ui = &http.Server{Handler: ui.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go hub.Run(runCtx)
+	if corsair != nil {
+		go corsair.Run(runCtx) // Quit's cancel closes its pipe
+	}
 	haCtx, haCancel := context.WithCancel(runCtx)
 	a.haCancel, a.haDone = haCancel, make(chan struct{})
 	go func() {
