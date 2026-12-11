@@ -64,6 +64,9 @@ function baseState() {
     boards: [],
     connection: { addresses: ['192.168.1.20'], port: 47123, listening: 47123, ui_port: 47124, token: 'ABCDE-FGHIJ-KLMNO-PQRST-UVWXY-Z' },
     app: { version: '1.0.0', name: 'DESKTOP-TEST', autostart: false, config_path: 'C:\\Users\\x\\AppData\\Roaming\\reflbo-stats\\config.json' },
+    home_assistant: { enabled: true, host: '192.168.1.10', port: 1883, username: 'reflbo-stats', prefix: 'homeassistant',
+                      interval_s: 5, password_set: true, state: 'connected', error: '', last_sent: '2026-12-10T13:02:11Z',
+                      device_id: '61c11b68' },
   };
 }
 
@@ -104,6 +107,16 @@ const button = (root, name) => {
   const b = all(root, 'button').find((e) => text(e) === name);
   assert.ok(b, `no button "${name}"`);
   return b;
+};
+const section = (root, title) => {
+  const s = all(root, 'section').find((e) => e.children.some((k) => k.tag === 'h2' && text(k) === title));
+  assert.ok(s, `no section "${title}"`);
+  return s;
+};
+const input = (root, label) => {
+  const i = all(root, 'input').find((e) => e.attrs['aria-label'] === label);
+  assert.ok(i, `no input "${label}"`);
+  return i;
 };
 const checkbox = (root, label) => {
   const l = all(root, 'label').find((e) => text(e).includes(label));
@@ -220,9 +233,10 @@ test('Start with Windows and the port go to the app', async () => {
   auto.checked = true;
   await auto.fire('change');
   assert.deepEqual(puts[0], { autostart: true });
-  const port = all(p.root, 'input').find((e) => e.attrs['aria-label'] === 'port');
+  const app = section(p.root, 'App');
+  const port = all(app, 'input').find((e) => e.attrs['aria-label'] === 'port');
   port.value = '48000';
-  await button(p.root, 'Apply').click();
+  await button(app, 'Apply').click();
   assert.deepEqual(puts[1], { port: 48000 });
   assert.doesNotMatch(text(p.root), /after a restart/);
 });
@@ -370,4 +384,156 @@ test('a newly ticked reading shows the decimals the app will save, and a changed
   assert.equal(shownDecimals(), '3');
   await button(p.root, 'Save').click();
   assert.deepEqual(saved[0][2], { key: 'k:temp', unit: 'V' }); // nothing picked: the app's default stands
+});
+
+/* ---- Home Assistant ---- */
+
+async function type(el, value) {
+  el.value = value;
+  await el.fire('input');
+}
+
+function haAnswer(puts) {
+  return (body, state) => {
+    puts.push(body);
+    const next = clone(state);
+    const { password, ...rest } = body;
+    Object.assign(next.home_assistant, rest);
+    if (password) next.home_assistant.password_set = true;
+    return reply(200, next);
+  };
+}
+
+test('the Home Assistant section sits between Connection and App and shows its settings and status', async () => {
+  const p = await open();
+  const heads = all(p.root, 'h2').map(text);
+  const at = heads.indexOf('Home Assistant');
+  assert.deepEqual(heads.slice(at - 1, at + 2), ['Connection', 'Home Assistant', 'App']);
+  const ha = section(p.root, 'Home Assistant');
+  assert.equal(input(ha, 'broker').value, '192.168.1.10');
+  assert.equal(input(ha, 'broker port').value, '1883');
+  assert.equal(input(ha, 'login').value, 'reflbo-stats');
+  assert.equal(input(ha, 'every').value, '5');
+  assert.equal(input(ha, 'discovery prefix').value, 'homeassistant');
+  const pw = input(ha, 'password');
+  assert.equal(pw.attrs.type, 'password');
+  assert.equal(pw.value, '');
+  assert.equal(pw.attrs.placeholder, 'saved');
+  assert.equal(checkbox(ha, 'Publish the readings to Home Assistant over MQTT').checked, true);
+  assert.match(text(ha), /\(HA's own must match\)/);
+  assert.match(text(ha), /Connected · sent /);
+  assert.match(text(ha), /In Home Assistant: device reflbo-stats-61c11b68\./);
+});
+
+test('a password not saved says so', async () => {
+  const s = baseState();
+  s.home_assistant.password_set = false;
+  const p = await open(s);
+  assert.equal(input(section(p.root, 'Home Assistant'), 'password').attrs.placeholder, 'none saved');
+});
+
+test('Apply sends the section, a typed password only once, and a refresh keeps the edits', async () => {
+  const puts = [];
+  const state = baseState();
+  const p = await open(state, { 'PUT /api/home-assistant': haAnswer(puts) });
+  let ha = section(p.root, 'Home Assistant');
+  await type(input(ha, 'broker'), '192.168.1.11');
+  await type(input(ha, 'password'), 'pw');
+  const next = clone(state);
+  next.home_assistant.last_sent = '2026-12-10T13:02:16Z';
+  next.items[0].value = 50;
+  p.setState(next);
+  await p.tick();
+  ha = section(p.root, 'Home Assistant');
+  assert.equal(input(ha, 'broker').value, '192.168.1.11');
+  await button(ha, 'Apply').click();
+  assert.deepEqual(puts[0], { enabled: true, host: '192.168.1.11', port: 1883, username: 'reflbo-stats',
+    prefix: 'homeassistant', interval_s: 5, password: 'pw' });
+  assert.equal(p.calls.at(-1).type, 'application/json');
+  ha = section(p.root, 'Home Assistant');
+  assert.equal(input(ha, 'password').value, '');
+  await button(ha, 'Apply').click();
+  assert.equal('password' in puts[1], false);
+  assert.equal(puts[1].host, '192.168.1.11');
+});
+
+test('unticking the box applies the section at once', async () => {
+  const puts = [];
+  const p = await open(baseState(), { 'PUT /api/home-assistant': haAnswer(puts) });
+  const box = checkbox(section(p.root, 'Home Assistant'), 'Publish the readings to Home Assistant over MQTT');
+  box.checked = false;
+  await box.fire('change');
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].enabled, false);
+  assert.equal(puts[0].host, '192.168.1.10');
+  assert.equal(checkbox(section(p.root, 'Home Assistant'), 'Publish the readings').checked, false);
+});
+
+test('Remove needs a second click, and Cancel keeps the device', async () => {
+  const posts = [];
+  const p = await open(baseState(), {
+    'POST /api/home-assistant/remove': (body, state) => {
+      posts.push(body);
+      const next = clone(state);
+      Object.assign(next.home_assistant, { enabled: false, state: 'off', last_sent: null });
+      return reply(200, next);
+    },
+  });
+  await button(section(p.root, 'Home Assistant'), 'Remove from Home Assistant').click();
+  assert.equal(posts.length, 0);
+  await button(section(p.root, 'Home Assistant'), 'Cancel').click();
+  assert.match(text(section(p.root, 'Home Assistant')), /Remove from Home Assistant/);
+  await button(section(p.root, 'Home Assistant'), 'Remove from Home Assistant').click();
+  await button(section(p.root, 'Home Assistant'), 'Confirm: remove the device and its entities from Home Assistant').click();
+  assert.deepEqual(posts, [{}]);
+  const ha = section(p.root, 'Home Assistant');
+  assert.equal(checkbox(ha, 'Publish the readings').checked, false);
+  assert.match(text(ha), /Off/);
+});
+
+test('a Home Assistant refusal shows the app\'s reason and keeps the edits', async () => {
+  const p = await open(baseState(), {
+    'PUT /api/home-assistant': () => reply(400, { error: 'the interval is 1-300 s' }),
+  });
+  let ha = section(p.root, 'Home Assistant');
+  await type(input(ha, 'every'), '0');
+  await button(ha, 'Apply').click();
+  ha = section(p.root, 'Home Assistant');
+  assert.match(text(ha), /the interval is 1-300 s/);
+  assert.equal(input(ha, 'every').value, '0');
+});
+
+test('the status line follows the refresh, and a device deleted in HA is said so', async () => {
+  const state = baseState();
+  let p = await open(state);
+  let next = clone(state);
+  Object.assign(next.home_assistant, { state: 'error', error: 'can\'t reach 192.168.1.10:1883' });
+  p.setState(next);
+  await p.tick();
+  assert.match(text(section(p.root, 'Home Assistant')), /Can't reach 192\.168\.1\.10:1883/);
+
+  const deleted = clone(state);
+  Object.assign(deleted.home_assistant, { enabled: false, state: 'off', error: 'deleted in Home Assistant', last_sent: null });
+  p.setState(deleted);
+  await p.tick();
+  let ha = section(p.root, 'Home Assistant');
+  assert.equal(checkbox(ha, 'Publish the readings').checked, false);
+  assert.match(text(ha), /Deleted in Home Assistant: switch it on to add it again/);
+
+  p = await open(baseState());
+  ha = section(p.root, 'Home Assistant');
+  const broker = input(ha, 'broker');
+  await type(broker, 'mine.lan');
+  p.setState(clone(deleted));
+  await p.tick();
+  assert.ok(below(p.root).includes(broker), 'the field being typed in is still the same one');
+  assert.equal(broker.value, 'mine.lan');
+  assert.match(text(section(p.root, 'Home Assistant')), /Deleted in Home Assistant/);
+});
+
+test('another section\'s redraw keeps the Home Assistant edits', async () => {
+  const p = await open(baseState(), { 'POST /api/token': (body, state) => reply(200, state) });
+  await type(input(section(p.root, 'Home Assistant'), 'broker'), 'mine.lan');
+  await button(p.root, 'New token').click();
+  assert.equal(input(section(p.root, 'Home Assistant'), 'broker').value, 'mine.lan');
 });

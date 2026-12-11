@@ -15,6 +15,8 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/Vybo/reflbo-stats-win/internal/config"
+	"github.com/Vybo/reflbo-stats-win/internal/ha"
+	"github.com/Vybo/reflbo-stats-win/internal/mqtt/mqtttest"
 )
 
 type offControl struct{}
@@ -35,10 +37,19 @@ func freePort(t *testing.T) int {
 // started: an app with the demo source on free ports, its config written first.
 func started(t *testing.T) (*App, config.Config, string) {
 	t.Helper()
+	return startedWith(t, nil)
+}
+
+// startedWith is started with the config changed by edit before it is written.
+func startedWith(t *testing.T, edit func(c *config.Config)) (*App, config.Config, string) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.json")
 	cfg := config.Default()
 	cfg.Port, cfg.UIPort = freePort(t), freePort(t)
 	cfg.Readings = []config.Reading{{Key: "demo:cpu:load", ID: "cpu_load", Label: "CPU load", Unit: "%", Scale: 1}}
+	if edit != nil {
+		edit(&cfg)
+	}
 	if err := config.Save(path, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -198,4 +209,73 @@ func TestATakenLANPortKeepsThePageAndCanBeChanged(t *testing.T) {
 		t.Fatalf("a board on the new port: %v", err)
 	}
 	c.CloseNow()
+}
+
+func haState(t *testing.T, a *App) map[string]any {
+	t.Helper()
+	res, err := http.Get(a.UIURL + "api/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var st struct {
+		HA map[string]any `json:"home_assistant"`
+	}
+	json.NewDecoder(res.Body).Decode(&st)
+	return st.HA
+}
+
+func TestTheAppPublishesToHomeAssistant(t *testing.T) {
+	b := mqtttest.Start(t)
+	a, _, _ := startedWith(t, func(c *config.Config) {
+		c.HA = config.HomeAssistant{Enabled: true, Host: "127.0.0.1", Port: b.Port, Prefix: "homeassistant", IntervalS: 1}
+	})
+	mqtttest.Eventually(t, "connected", func() bool { return haState(t, a)["state"] == "connected" })
+	topics := ha.TopicsFor("homeassistant", ha.DeviceID())
+	if p, _ := b.Retained(topics.Availability); string(p) != "online" {
+		t.Fatalf("availability %q", p)
+	}
+	if _, ok := b.Retained(topics.Config); !ok {
+		t.Fatal("no config retained")
+	}
+	if id := haState(t, a)["device_id"]; id != ha.DeviceID() {
+		t.Fatalf("device id %v", id)
+	}
+	start := time.Now()
+	a.Quit()
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Quit took %v", d)
+	}
+	mqtttest.Eventually(t, "offline", func() bool { p, _ := b.Retained(topics.Availability); return string(p) == "offline" })
+}
+
+func TestQuitShutsTheDoorBeforeClosingTheBoards(t *testing.T) {
+	a, cfg, _ := started(t)
+	dial := func() (*websocket.Conn, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		c, _, err := websocket.Dial(ctx, fmt.Sprintf("ws://127.0.0.1:%d/v1/stream", cfg.Port),
+			&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + cfg.Token}}})
+		return c, err
+	}
+	c, err := dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c.Write(ctx, websocket.MessageText, []byte(`{"type":"hello","protocol":1,"interval_ms":1000}`))
+	time.Sleep(200 * time.Millisecond) // the hello seen; this board never reads, so its close takes 5 s
+	go a.Quit()
+	time.Sleep(time.Second)
+	if c2, err := dial(); err == nil {
+		c2.CloseNow()
+		t.Fatal("a new board got in a second into Quit")
+	}
+	select {
+	case <-a.Done():
+	case <-time.After(7 * time.Second):
+		t.Fatal("Quit didn't finish")
+	}
 }

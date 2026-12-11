@@ -1,7 +1,7 @@
 # reflbo-stats: design spec
 
 - **Date:** 2026-10-19
-- **Status:** As built (r3, after the branch's review); the owner's checks on the PC wait (§10). r6 designs Home Assistant over MQTT (§6a), approved by the owner on 2026-12-10, not built yet
+- **Status:** As built (r3, after the branch's review); the owner's checks on the PC wait (§10). Home Assistant over MQTT (§6a), designed in r6 and approved by the owner on 2026-12-10, is as built in r7, and the owner reported its checks (§6a.7) passing on 2026-12-11
 - **Covers:** the Windows tray app that serves a PC's HWiNFO sensors to [reflbo](https://github.com/Vybo/reflbo) boards on the LAN
 - **Related:** reflbo's design spec, `docs/specs/2026-09-25-firmware-design.md` in the reflbo repository: §12a (the protocol and the board's side), decisions D44 and D52 (§1.2), milestone M7 (§18). Where the two disagree on the protocol, reflbo's §12a wins; fix this file.
 
@@ -33,13 +33,16 @@ internal/hwinfo/    the shared-memory reader: header, sensors, readings, states 
 internal/source/    the Source interface; HWiNFO (Windows) and Demo (all builds)
 internal/config/    config.json: the picked readings, the token, the ports, auto-start
 internal/server/    the LAN API (/v1/info, /v1/stream) and the settings page's API     [tests with httptest]
+internal/mqtt/      an MQTT 3.1.1 client on the standard library; mqtttest, a fake broker [tests on it]
+internal/ha/        Home Assistant: discovery, the session, the device id (§6a)       [tests on mqtttest]
+internal/app/       start and stop: the config, the source, the hub, the listeners, HA
 internal/autostart/ the per-user Run key (Windows; a no-op elsewhere)
 web/                the settings page: plain HTML, CSS and JS, embedded               [tests in Node]
 testdata/           HWiNFO dumps made with -dump on the owner's PC
 ```
 
 - **One loop** reads the source at the fastest interval a connected board asks for, never faster than 250 ms, and with no board at 1 s for the settings page. Each board gets the newest values at its own interval.
-- **Dependencies:** `fyne.io/systray` (Apache-2.0), `github.com/coder/websocket` (ISC), `golang.org/x/sys/windows` (BSD-3). Nothing else beyond the standard library.
+- **Dependencies:** `fyne.io/systray` (Apache-2.0), `github.com/coder/websocket` (ISC), `golang.org/x/sys/windows` (BSD-3). Nothing else beyond the standard library: the MQTT client (§6a) adds none.
 - **Builds:** `GOOS=windows GOARCH=amd64 go build -ldflags "-H windowsgui"` from the Mac. The demo source makes the same binary run on macOS for tests.
 
 ## 4. Reading HWiNFO
@@ -89,7 +92,7 @@ As built: a newly ticked reading goes to the app with its key alone, and the app
 - **A LAN port the app can't open** (another program holds it) doesn't stop it: the settings page and the tray run, the page says why under Connection (and opens by itself at a start), and Apply on a new port opens it at once.
 - **Token:** 128 random bits, shown as 26 base32 characters in groups. "New token" on the page closes every board's connection.
 
-## 6a. Home Assistant over MQTT (r6: designed, not built)
+## 6a. Home Assistant over MQTT (r6 designed, r7 as built)
 
 The owner's Home Assistant should have the picked readings as sensors of their own, so HA's dashboards, its automations and screens that show HA's entities, such as Tessera ([homeassistant_espscreen](https://github.com/MaxGramser/homeassistant_espscreen)), can use them. The boards' side doesn't change.
 
@@ -126,7 +129,7 @@ Owner decisions (2026-12-10, reflbo D52):
     - differs on every PC and for every Windows user;
     - can't be copied to a second PC with config.json (two PCs with one client id would knock each other off the broker).
     - Elsewhere (the demo on the Mac), it is derived the same way from the host name and the user name.
-  - **Name:** the computer name, Windows' DNS host name (`os.Hostname`), or "PC" when it can't be read. "The computer name as an id" below is that name under `config.MakeID`'s rules, not cut to 15 characters.
+  - **Name:** the computer name, Windows' DNS host name (`os.Hostname`), or "PC" when it can't be read. "The computer name as an id" below is that name under `config.MakeID`'s rules, not cut to 15 characters; a name with no letter or digit gives `pc` (as built).
   - Manufacturer "reflbo", model "reflbo-stats", `sw_version` the app's version. Origin (`o`): reflbo-stats, its version, and the repository's URL.
   - `qos: 1` for the whole device, so HA subscribes to its availability at QoS 1.
 - **One sensor per picked reading**, from the boards' list (§5), all of it and in its order.
@@ -193,7 +196,9 @@ The prefix is `homeassistant` by default.
   3. From then on:
      - the state every interval;
      - HWiNFO's state within a second of a change;
-     - the discovery config again when the readings or the interval change (`expire_after` follows the interval), and on HA's `online` after a random wait of 1–5 s.
+     - the discovery config again when the readings or the interval change (`expire_after` follows the interval), and on HA's `online` after a random wait of 1–5 s;
+     - the state again 1.5 s after every discovery config (as built): HA applies a changed config in a task of its own, and a sensor with `expire_after` stays unavailable until a state arrives after that. On an interval change, the interval's ticker restarts from that state.
+  - Nothing goes out before the hub's first sample, whose HWiNFO state would be empty, and an empty retained payload deletes a topic.
   - The app's own discovery configs come back on its subscription, because MQTT 3.1.1 has no "no local". Non-empty ones are ignored.
 - **The device deleted in HA:** HA then publishes an empty retained config on the app's topic. The app switches HA off and the page says "Deleted in Home Assistant: switch it on to add it again". If the device is deleted while the app isn't connected, the next connect finds no config and adds it back. The README says to switch HA off on the page, or use Remove, instead.
 - **A stub HA misses** (HA was down when it went out) leaves an orphaned entity, which the owner deletes in HA.
@@ -202,12 +207,15 @@ The prefix is `homeassistant` by default.
   - It publishes an empty retained discovery config, which deletes the device and its entities in HA. This needs HA running, with the device discovered; otherwise the entities stay behind for the owner to delete.
   - Their state history goes at HA's purge (10 days by default). Their long-term statistics stay until the owner deletes them under Developer tools ▸ Statistics.
   - It empties the retained availability and HWiNFO topics, disconnects, and switches HA off.
-- **A new discovery prefix** empties the config under the old one first. If HA still watches the old prefix, that deletes the device there, and HA finds it under the new prefix only once HA's own prefix is changed too. The page says so beside the field.
+- **A new discovery prefix** empties the config under the old one first, if the session is connected at that moment (as built); HA watches one prefix, so a config left under the other is never seen. If HA still watches the old prefix, that deletes the device there, and HA finds it under the new prefix only once HA's own prefix is changed too. The page says so beside the field.
 - **Quit** publishes `offline` and disconnects, within 1 s, while the boards close.
 - **A lost connection** (the PC sleeps, the broker restarts):
   - The broker publishes the will 1.5 × the keep-alive after the last packet it got from the app: about 45 s.
   - The client reconnects after 1 s, doubling the wait each time up to 60 s.
   - A refused login (CONNACK 4 or 5) waits 5 min, or until the settings change. The Mosquitto broker app caches logins and ACLs for 5 min anyway.
+  - A refused subscription (SUBACK 0x80: an ACL without read on `homeassistant/status` or the app's config topic) ends the session and waits as a refused login does (as built).
+  - The wait starts again at 1 s once a connection has stayed up for 60 s (as built).
+  - A retry with the settings that just failed keeps saying why (for example "can't reach `host:port`") while it dials, rather than "connecting" for up to 10 s against a port that never answers. New settings, or switching HA off, cut a dial short; a change that keeps the session (the interval) is applied once it connects (as built, from the final review).
 - **Not in it:** QoS 2, MQTT 5, WebSocket transport, TLS (§6a.8), and commands from HA.
 
 ### 6a.5 Pace
@@ -237,12 +245,12 @@ config.json gains an optional section; the schema stays 1:
 - **Loading.** The section is kept raw while the file loads, then decoded on its own, field by field. It never fails `config.Load`, which would bring the defaults and a new token. A section that can't be used (a hand edit) switches HA off, with a reason the page shows; the reason isn't saved. HA's checks stay out of `config.Validate`: the page's API runs them, and only while HA is on.
 - **An older exe** ignores the section, and drops it at its next save. The settings and the password are then lost, but the device id stays the same.
 - **Limits:**
-  - the host: needed while HA is on;
+  - the host: needed while HA is on; a host name or an address without a port (no whitespace or `/`, at most 253 bytes, nothing `net.SplitHostPort` can split);
   - the port: 1–65535, default 1883;
   - the interval: 1–300 s, default 5;
   - the prefix: `[A-Za-z0-9_-]+`, default `homeassistant`;
   - the username and password: at most 127 bytes each, as the board's.
-- **Two picked readings with one key** are refused by `PUT /api/readings`, since the key makes the `unique_id`; the page can't send them anyway. The check stays out of `config.Validate`, so an existing file can't fail to load over it. The publisher skips the second of a pair a hand edit made.
+- **Two picked readings with one key** are refused by `PUT /api/readings` ("`<id>`: picked twice"), since the key makes the `unique_id`; the page can't send them anyway. The check stays out of `config.Validate`, so an existing file can't fail to load over it. The publisher skips the second of a pair a hand edit made.
 - **The password:**
   - It is write-only: no API returns it, and nothing logs it.
   - On Windows it is sealed with DPAPI, as base64: `CryptProtectData` for the current user with `CRYPTPROTECT_UI_FORBIDDEN`, through `golang.org/x/sys/windows`, the output freed with `LocalFree`. Elsewhere (the demo, the tests) it is plain.
@@ -250,6 +258,9 @@ config.json gains an optional section; the schema stays 1:
   - A change of host, port or username drops the stored password unless the same request brings one. Otherwise anything that reaches the loopback page could send the saved password to a broker of its own (§12, other Windows sessions).
 - **The page:** a section of its own between Connection and App.
   - It keeps its own copy of the fields being edited, as the readings' editor does. Neither the 1 s refresh nor another section's redraw replaces them; only its status line refreshes.
+  - One exception (as built): with no edit in progress, a refresh that finds the saved settings changed redraws the section, so the box unticks when a device deleted in HA switches publishing off.
+  - The checkbox applies at once, sending the whole section; the other fields wait for Apply (as built).
+  - It shows the device id, "In Home Assistant: device reflbo-stats-`<id>`.", which the README's ACL names (as built).
   - Its port field is labelled "broker port", apart from the App section's port.
 
 ```
@@ -270,18 +281,19 @@ Home Assistant
   - the broker refused the login;
   - the broker refused (code N);
   - the connection was lost, trying again in N s;
+  - the broker refused the subscriptions (check its ACL) (as built);
   - deleted in Home Assistant.
 - **API:**
   - `PUT /api/home-assistant` takes the settings, with a password only when one is typed.
   - `POST /api/home-assistant/remove` is the button; its body is `{}`.
   - Both pass the page's guard and answer with the snapshot.
-  - The snapshot gains `home_assistant`: the settings without the password, `password_set`, `state` (`off`, `connecting`, `connected` or `error`), `error` and `last_sent`.
-- **The tray's tooltip** gains `· HA connected`, `off` or `error`. There is no new icon. Windows keeps 127 UTF-16 units: systray copies the tooltip into a 128-unit buffer with its terminator and cuts the rest silently.
+  - The snapshot gains `home_assistant`: the settings without the password, `password_set`, `state` (`off`, `connecting`, `connected` or `error`), `error`, `last_sent` and `device_id`. While HA is off, `error` carries the reason a hand-edited section can't be used.
+- **The tray's tooltip** gains `· HA` and the state word as it is: `connected`, `connecting`, `off` or `error`. There is no new icon. Windows keeps 127 UTF-16 units: systray copies the tooltip into a 128-unit buffer with its terminator and cuts the rest silently.
 
 ### 6a.7 Code, tests and checks
 
 - **Packages:**
-  - `internal/mqtt`: the client. About 450 lines; a throwaway prototype had 417.
+  - `internal/mqtt`: the client. About 450 lines; a throwaway prototype had 417. As built: 540, and the fake broker in `mqtttest` 468.
     - CONNECT with a will and a login; CONNACK;
     - PUBLISH at QoS 0 and 1, with PUBACK; incoming PUBLISH;
     - SUBSCRIBE and SUBACK;
@@ -325,9 +337,7 @@ Home Assistant
   2. Sleep makes them unavailable within about 45 s, and waking brings them back.
   3. The sealed password survives a restart.
   4. HWiNFO quitting makes the readings unavailable while the HWiNFO sensor says why.
-- **When it is built:**
-  - §3, §7, §8, §9, §10 and §12 take their lines.
-  - AGENTS.md takes the new packages, and a rule: the MQTT password is a secret like the token, and a config with one never goes into git.
+- **Built (r7):** §3, §7, §8, §9, §10 and §12 have their lines. AGENTS.md has the new packages, and a rule: the MQTT password is a secret like the token, and a config with one never goes into git.
 
 ### 6a.8 Limits and risks
 
@@ -363,6 +373,7 @@ Home Assistant
     - the PC's address(es) and port, to enter on reflbo's PC page;
     - the token, with Copy and New token;
     - the LAN port (Apply opens it at once).
+  - **Home Assistant** (§6a.6): Publish, the broker and its port, the login and a write-only password, the interval, the discovery prefix, Apply, the status line, Remove from Home Assistant, and the device id.
   - **App:** Start with Windows, the LAN port (Apply opens it at once), the version, and the config file's path.
 - **As built:**
   - the live values refresh every second without redrawing the fields being edited; an edit updates Save and Undo in place, so the focus stays and the first click saves; the search redraws the list under its box, and a group the owner collapsed stays collapsed;
@@ -377,12 +388,12 @@ Home Assistant
 - **Right-click menu:**
   - **Open settings**;
   - **Start with Windows**, ticked when on;
-  - **Quit**, which closes the boards' connections cleanly, so they end their sessions at once rather than after 15 s.
+  - **Quit**, which closes the boards' connections cleanly, so they end their sessions at once rather than after 15 s. As built, it shuts the LAN port first, so no board comes in while the others leave; then it closes the boards and tells Home Assistant `offline` at the same time; then it closes the settings page.
 - **Icon:** shows the state: normal, a warning mark while HWiNFO isn't "ok", and a dot while a board is connected.
 - **Auto-start:** off by default. When on, it is the per-user Run key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) with the exe's path, so no administrator rights are needed. Turning it off removes the key.
 - **One instance:** a second start opens the first one's page and exits. As built, the settings page's port tells: a second app can't listen on it.
 - **The first start**, with no reading picked, opens the settings page.
-- **The tooltip** reads HWiNFO's state and the number of boards; the menu's Start with Windows follows the page's checkbox within 2 s.
+- **The tooltip** reads HWiNFO's state, the number of boards and Home Assistant's state word, `reflbo-stats · HWiNFO ok · 2 board(s) · HA connected`, cut at a character to 127 UTF-16 units; the menu's Start with Windows follows the page's checkbox within 2 s.
 
 ## 9. Configuration
 
@@ -396,9 +407,13 @@ Home Assistant
   "token": "…",
   "readings": [
     { "key": "0xf0000400:0:0x1000000", "id": "cpu_load", "label": "CPU load", "unit": "%", "scale": 1, "decimals": 0, "min": 0, "max": 100 }
-  ]
+  ],
+  "home_assistant": { "enabled": true, "host": "192.168.1.10", "port": 1883, "username": "reflbo-stats",
+    "password": "<sealed>", "prefix": "homeassistant", "interval_s": 5 }
 }
 ```
+
+The `home_assistant` section is optional (§6a.6): an older file without it gets HA off with its defaults, and a section that can't be used switches HA off without failing the load. Its password is sealed with DPAPI for the Windows user; a config.json with one never goes into git.
 
 A reading whose key HWiNFO no longer has (another CPU, a removed drive) stays in the list, marked missing, and is sent as `null`. Auto-start lives in the Run key, not in the file. A missing or broken file and `.bak` give the defaults, written at once. The log is `log.txt` beside it, started afresh past 1 MB; the exe has no console.
 
@@ -408,10 +423,12 @@ A reading whose key HWiNFO no longer has (another CPU, a removed drive) stays in
   - the reader on the owner's dumps (sizes, states, labels, a newer element size, a truncated mapping);
   - the server (401, `/v1/info`, the stream's catalogue, readings, intervals, `null`s, limits, 8 boards, Quit's close);
   - the config file (atomic write, `.bak`, ids);
-  - the demo source.
+  - the demo source;
+  - Home Assistant (§6a.7): MQTT 3.1.1's packets, the client against the fake broker in `internal/mqtt/mqtttest`, the discovery config as a golden file and every row of the unit table, the publisher's session (availability, HWiNFO's state, stubs, a device deleted in HA, Remove, a new prefix, refused logins and subscriptions, reconnects, Quit within 1 s), the page's HA API (the password never comes back, a new broker drops it, two writers at once), and the app end to end against the fake broker.
 - **The page:** Node's test runner against a fake API, as reflbo's page tests run, and screenshots in headless Chrome.
-- **The exe:** cross-compiled, and its size checked.
+- **The exe:** cross-compiled, and its size checked: 8 284 160 bytes at r7, 107 520 more than before Home Assistant.
 - **With a board:** the demo source on the Mac serves a real reflbo board, which finds it at a sync and draws it, as reflbo's M7 plan checks.
+- **With a broker:** the demo on the Mac against a local Mosquitto, then the owner's broker and HA (§6a.7).
 - **On the owner's PC:**
   1. it starts, and the firewall prompt appears;
   2. HWiNFO Pro is found;
@@ -433,13 +450,11 @@ A reading whose key HWiNFO no longer has (another CPU, a removed drive) stays in
 
 Minors from the branch's review (2026-10-19), to fix where later work touches the code:
 - Nothing keeps the app's own frames under 8 KB: labels full of `<`, `>` or `&` are escaped to 6 bytes each (`SetEscapeHTML(false)` and a size check on Save).
-- A new token or Quit closes the boards one after another, 5 s each for one that doesn't answer; the LAN listener should stop first, and the closes run at once.
 - The ping waits in the write loop, delaying the readings by a round trip every 5 s.
 - A hello without `interval_ms` gets 250 ms, not 1 s; `1000.0` doesn't parse.
 - The source's loop and each board's ticker aren't in step, so a value can be an interval old or repeat; a board before its hello slows the loop to 10 s.
 - A fifth interval change in a row is dropped (a queue of four).
-- Any settings change resends an unchanged catalogue.
-- The config file is two renames, not one replace (`ReplaceFileW`), and Defender's sharing violations aren't retried; the page's API doesn't serialise its read-modify-write of it.
+- The config file is two renames, not one replace (`ReplaceFileW`), and Defender's sharing violations aren't retried.
 - ANSI text reads as Latin-1, not the system code page (cp1250 letters); a UTF-8 field cut mid-character falls back whole.
 - The scale field shows a bad input back as NaN (Save is blocked with a message, and a decimal comma works); `maxlength` counts characters where the app counts bytes.
 - The Origin check takes any loopback port; an oversized body gets "send a list of readings", not 413.
@@ -452,6 +467,19 @@ Minors from the branch's review (2026-10-19), to fix where later work touches th
 - A board closed by New token while its upgrade is in flight gets 1001 with no reason (the board shows "the PC app quit"; the session ends either way).
 - A port-open failure other than "address in use" (WSAEACCES from Hyper-V's or WSL's reserved ranges) ends the windowed app through `logger.Fatal` with nothing on screen; it is in `log.txt` now.
 - A failed port change shows the port as "—" and "boards can't reach this PC" while the old listener still serves the boards.
+
+Fixed with Home Assistant (r7, §6a.7): the catalogue resent on any settings change; the page's unserialised read-modify-write of config.json; the boards closed one after another, with the LAN listener last.
+
+Minors from the Home Assistant work (2026-12-10):
+- An edit in progress in the HA section keeps the box ticked when a device deleted in HA switches publishing off (the status line says so); Apply then switches it on again and adds the device back.
+- A QoS 1 publish or subscribe in a session has no deadline: a broker that answers pings but never acknowledges wedges the session (status "connected", nothing sent) until Quit. Mosquitto always acknowledges.
+- `Conn.write` takes its mutex before honouring its ctx, so goodbye's 1 s can wait behind a write stuck on a full send buffer.
+- The stale-refresh race above can untick the HA box for about a second after it was ticked; an edit in that second then saves HA off.
+- The checkbox sends unapplied field edits with it (plan ruling 4): unticking while the host or login is half-typed saves it and drops the password.
+- The page can't clear a saved password, and a password without a login is saved but never sent (MQTT's rule), without a word.
+- Remove while HA is off doesn't check the saved prefix: an empty one reports success while the device stays in HA.
+- The publisher logs nothing about its sessions (connects, refusals, losses).
+- The README and §6a.2 say the sensors come in the list's order; the config's `cmps` is sorted by component id, and HA orders entities itself. The password files cite §6a.4 for rules that are in §6a.6.
 
 ## 13. Licence
 
@@ -467,3 +495,5 @@ GPL-3.0-only, as reflbo (its D46, 2026-10-21); versions up to `fef9fa7` stay Apa
 | r4 | 2026-10-20 | The final review's fixes: the log file first, the polling period only from a header that has it, a null scale refused, the scale's comma and its message, sensors appearing after the page opened, the decimals a new reading shows; the Connection wording (§7) and the new open items (§12) |
 | r5 | 2026-10-21 | The licence: GPL-3.0-only, as reflbo (its D46) (§13) |
 | r6 | 2026-12-10 | Home Assistant over MQTT designed (§6a), from the owner's decisions: discovery to the owner's broker, an in-house client, every 5 s by default; the scope (§2) |
+| r7 | 2026-12-10 | Home Assistant as built on `feat/ha-mqtt` (§6a): the state again after each discovery, a new prefix cleared only while connected, a refused subscription's status and wait, the host check, the page's device id, its checkbox applying at once and the refresh that follows a deleted device; the packages (§3), the page (§7), the tooltip and Quit's order (§8), the config (§9), the tests and the exe's size (§10); three open items fixed and one new (§12) |
+| r8 | 2026-12-11 | Home Assistant: the owner reported its checks passing (§6a.7), and it went to `main` |

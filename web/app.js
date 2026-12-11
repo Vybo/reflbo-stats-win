@@ -1,7 +1,7 @@
 'use strict';
 /* The settings page (spec §7): plain JS, no build step. Its API, on 127.0.0.1 only: GET /api/state,
- * PUT /api/readings, POST /api/token, PUT /api/app. Live values refresh every second without touching the
- * fields being edited. */
+ * PUT /api/readings, POST /api/token, PUT /api/app, PUT /api/home-assistant, POST /api/home-assistant/remove.
+ * Live values refresh every second without touching the fields being edited. */
 
 const MAX_READINGS = 32;
 
@@ -19,6 +19,10 @@ let filter = '';
 let confirming = false; // New token waits for its second click
 let message = null;    // { text, error } after a save
 let appMessage = null; // the same for the App section
+let haEdit = null;     // the Home Assistant section's copy: its settings and a typed password (spec §6a.6)
+let haDirty = false;   // haEdit has edits the app hasn't had
+let haRemoving = false; // Remove waits for its second click
+let haMessage = null;  // the app's refusal, beside Apply
 const closedGroups = new Set(); // the sensor groups the owner collapsed
 const shown = new Map(); // a reading's key -> the elements showing its live value
 const parts = {};      // the sections and controls updated in place
@@ -339,6 +343,107 @@ function appSection() {
     h('p', { class: 'muted', text: `Version ${a.version} on ${a.name}. Settings in ${a.config_path}.` }));
 }
 
+/* ---- Home Assistant (spec §6a) ---- */
+
+const HA_SAVED = ['enabled', 'host', 'port', 'username', 'prefix', 'interval_s', 'password_set'];
+
+function haCopy() {
+  const s = state.home_assistant;
+  haEdit = { enabled: s.enabled, host: s.host, port: String(s.port), username: s.username, prefix: s.prefix,
+             interval_s: String(s.interval_s), password: '' };
+  haDirty = false;
+}
+
+function haSaved(s) { return JSON.stringify(HA_SAVED.map((k) => s[k])); }
+
+function capital(t) { return t.charAt(0).toUpperCase() + t.slice(1); }
+
+function haStatus() {
+  const s = state.home_assistant;
+  if (s.error === 'deleted in Home Assistant') return ['muted', 'Deleted in Home Assistant: switch it on to add it again'];
+  if (s.state === 'connecting') return ['muted', 'Connecting…'];
+  if (s.state === 'connected') {
+    return ['muted', s.last_sent ? `Connected · sent ${new Date(s.last_sent).toLocaleTimeString()}` : 'Connected'];
+  }
+  if (s.error) return ['error', capital(s.error)];
+  return ['muted', s.state === 'off' ? 'Off' : capital(s.state)];
+}
+
+function showHAStatus() {
+  const [cls, words] = haStatus();
+  parts.haStatus.className = cls;
+  parts.haStatus.textContent = words;
+}
+
+function swapHA() {
+  const el = haSection();
+  parts.ha.replaceWith(el);
+  parts.ha = el;
+}
+
+/* What Apply sends: the whole section, numbers as numbers, and a password only when one is typed. */
+function haBody() {
+  const body = { enabled: haEdit.enabled, host: haEdit.host, port: Number(haEdit.port), username: haEdit.username,
+                 prefix: haEdit.prefix, interval_s: Number(haEdit.interval_s) };
+  if (haEdit.password !== '') body.password = haEdit.password;
+  return body;
+}
+
+async function haSend(method, path, body) {
+  try {
+    state = await api(method, path, body);
+    haCopy();
+    haMessage = null;
+  } catch (e) {
+    haMessage = e.message;
+  }
+  swapHA();
+}
+
+function applyHA() { return haSend('PUT', '/api/home-assistant', haBody()); }
+
+async function removeHA() {
+  if (!haRemoving) {
+    haRemoving = true;
+    swapHA();
+    return;
+  }
+  haRemoving = false;
+  await haSend('POST', '/api/home-assistant/remove', {});
+}
+
+function haField(name, label, type, attrs = {}) {
+  return h('input', { type, value: haEdit[name], 'aria-label': label, ...attrs, oninput: (ev) => {
+    haEdit[name] = ev.target.value;
+    haDirty = true;
+  } });
+}
+
+function haSection() {
+  const s = state.home_assistant;
+  parts.haStatus = h('span', {});
+  showHAStatus();
+  return h('section', {}, h('h2', { text: 'Home Assistant' }),
+    h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: haEdit.enabled, onchange: (ev) => {
+      haEdit.enabled = ev.target.checked;
+      return applyHA();
+    } }), 'Publish the readings to Home Assistant over MQTT'),
+    h('p', { class: 'row ha' }, h('span', {}, 'Broker ', haField('host', 'broker', 'text', { maxlength: 253 })),
+      h('span', {}, 'Port ', haField('port', 'broker port', 'number', { min: 1, max: 65535 }))),
+    h('p', { class: 'row ha' }, h('span', {}, 'Login ', haField('username', 'login', 'text', { maxlength: 127, autocomplete: 'off' })),
+      h('span', {}, 'Password ', haField('password', 'password', 'password', { maxlength: 127, autocomplete: 'new-password',
+        placeholder: s.password_set ? 'saved' : 'none saved' }))),
+    h('p', { class: 'row ha' }, h('span', {}, 'Every ', haField('interval_s', 'every', 'number', { min: 1, max: 300 }), ' s'),
+      h('span', {}, 'Discovery prefix ', haField('prefix', 'discovery prefix', 'text')),
+      h('span', { class: 'muted', text: '(HA\'s own must match)' })),
+    h('p', { class: 'row' }, h('button', { class: 'primary', text: 'Apply', onclick: applyHA }), parts.haStatus,
+      haMessage ? h('span', { class: 'error', text: haMessage }) : null),
+    h('p', { class: 'row' },
+      h('button', { text: haRemoving ? 'Confirm: remove the device and its entities from Home Assistant' : 'Remove from Home Assistant', onclick: removeHA }),
+      haRemoving ? h('button', { text: 'Cancel', onclick: () => { haRemoving = false; swapHA(); } }) : null),
+    s.device_id ? h('p', { class: 'muted', text: `In Home Assistant: device reflbo-stats-${s.device_id}.` }) : null);
+}
+
 function renderPill() {
   const pill = document.getElementById('pill');
   const [cls] = HWINFO[state.hwinfo.status] || ['bad'];
@@ -353,10 +458,11 @@ function render() {
   parts.picked = h('section', {});
   parts.sensors = h('section', {});
   parts.boards = boardsSection();
+  parts.ha = haSection();
   renderPicked();
   renderSensors();
   fill(document.getElementById('app'), parts.hwinfo, parts.picked, parts.sensors, parts.boards,
-    connectionSection(), appSection());
+    connectionSection(), parts.ha, appSection());
 }
 
 /* The live refresh: the values, HWiNFO's state and the boards; the editor and the search stay as they are. */
@@ -371,7 +477,14 @@ async function refresh() {
   const savedChanged = JSON.stringify(next.picked) !== JSON.stringify(state.picked);
   const sensorsChanged = next.hwinfo.status !== state.hwinfo.status
     || JSON.stringify(next.items.map((it) => it.key)) !== JSON.stringify(state.items.map((it) => it.key));
+  const haChanged = haSaved(next.home_assistant) !== haSaved(state.home_assistant);
   state = next;
+  if (haChanged && !haDirty) { // switched off from elsewhere (a device deleted in HA): the box follows
+    haCopy();
+    swapHA();
+  } else {
+    showHAStatus(); // the fields keep their edits and their focus
+  }
   if (savedChanged && !dirty) {
     picked = clone(state.picked);
     renderPicked();
@@ -402,6 +515,7 @@ async function start() {
     return;
   }
   picked = clone(state.picked);
+  haCopy();
   render();
   setInterval(refresh, 1000);
 }

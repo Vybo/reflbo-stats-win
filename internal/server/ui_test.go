@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Vybo/reflbo-stats-win/internal/config"
+	"github.com/Vybo/reflbo-stats-win/internal/ha"
 	"github.com/Vybo/reflbo-stats-win/internal/source"
 )
 
@@ -27,7 +29,28 @@ type uiRig struct {
 	srv  *httptest.Server
 	path string
 	ctl  *fakeControl
+	ha   *fakeHA
 }
+
+// fakeHA is the publisher as the page drives it.
+type fakeHA struct {
+	mu        sync.Mutex
+	status    ha.Status
+	changed   int
+	removeErr error
+	removes   int
+}
+
+func (f *fakeHA) Status() ha.Status { f.mu.Lock(); defer f.mu.Unlock(); return f.status }
+func (f *fakeHA) Changed()          { f.mu.Lock(); f.changed++; f.mu.Unlock() }
+func (f *fakeHA) Remove(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removes++
+	return f.removeErr
+}
+func (f *fakeHA) DeviceID() string { return "61c11b68" }
+func (f *fakeHA) changes() int     { f.mu.Lock(); defer f.mu.Unlock(); return f.changed }
 
 func newUIRig(t *testing.T) *uiRig {
 	t.Helper()
@@ -46,7 +69,8 @@ func newUIRig(t *testing.T) *uiRig {
 	ctx, cancel := context.WithCancel(context.Background())
 	go hub.Run(ctx)
 	ctl := &fakeControl{}
-	ui := &UI{Hub: hub, Path: path, Control: ctl, Addresses: func() []string { return []string{"192.168.1.20"} },
+	fha := &fakeHA{status: ha.Status{State: "off"}}
+	ui := &UI{Hub: hub, Path: path, Control: ctl, HA: fha, Addresses: func() []string { return []string{"192.168.1.20"} },
 		Listen: func(port int) error {
 			if port == 48001 {
 				return errors.New("listen tcp :48001: bind: address already in use")
@@ -57,7 +81,7 @@ func newUIRig(t *testing.T) *uiRig {
 	srv := httptest.NewServer(ui.Handler())
 	t.Cleanup(func() { cancel(); srv.Close() })
 	time.Sleep(50 * time.Millisecond) // the first sample
-	return &uiRig{ui: ui, hub: hub, srv: srv, path: path, ctl: ctl}
+	return &uiRig{ui: ui, hub: hub, srv: srv, path: path, ctl: ctl, ha: fha}
 }
 
 func (r *uiRig) do(t *testing.T, method, path, body string, headers ...string) (int, map[string]any) {
@@ -281,5 +305,188 @@ func TestAnExplicitNullScaleIsRefused(t *testing.T) {
 	}
 	if len(r.hub.Config().Readings) != len(before) {
 		t.Fatal("a refused list was saved")
+	}
+}
+
+func (r *uiRig) raw(t *testing.T, path string) string {
+	t.Helper()
+	res, err := http.Get(r.srv.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var buf bytes.Buffer
+	buf.ReadFrom(res.Body)
+	return buf.String()
+}
+
+func (r *uiRig) saved(t *testing.T) config.Config {
+	t.Helper()
+	c, err := config.Load(r.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func haOf(st map[string]any) map[string]any { h, _ := st["home_assistant"].(map[string]any); return h }
+
+const enableHA = `{"enabled":true,"host":" 192.168.1.10 ","port":1883,"username":"reflbo-stats","password":"pw",` +
+	`"prefix":"homeassistant","interval_s":5}`
+
+func TestTheStateHasHomeAssistant(t *testing.T) {
+	r := newUIRig(t)
+	c := r.hub.Config()
+	sealed, _ := config.SealPassword("pw")
+	c.HA = config.HomeAssistant{Enabled: true, Host: "192.168.1.10", Port: 1883, Username: "reflbo-stats",
+		Password: sealed, Prefix: "homeassistant", IntervalS: 5}
+	r.hub.SetConfig(c)
+	at := time.Date(2026, 12, 10, 13, 2, 11, 0, time.UTC)
+	r.ha.mu.Lock()
+	r.ha.status = ha.Status{State: "connected", LastSent: &at}
+	r.ha.mu.Unlock()
+	_, st := r.do(t, "GET", "/api/state", "")
+	h := haOf(st)
+	want := map[string]any{"enabled": true, "host": "192.168.1.10", "port": float64(1883), "username": "reflbo-stats",
+		"prefix": "homeassistant", "interval_s": float64(5), "password_set": true, "state": "connected", "error": "",
+		"last_sent": "2026-12-10T13:02:11Z", "device_id": "61c11b68"}
+	for k, v := range want {
+		if h[k] != v {
+			t.Fatalf("home_assistant.%s = %v, want %v (%v)", k, h[k], v, h)
+		}
+	}
+	if body := r.raw(t, "/api/state"); strings.Contains(body, `"pw"`) || strings.Contains(body, sealed) {
+		t.Fatal("the state carries the password")
+	}
+}
+
+func TestHASettingsAreCheckedSavedAndApplied(t *testing.T) {
+	r := newUIRig(t)
+	n := r.ha.changes()
+	if code, st := r.do(t, "PUT", "/api/home-assistant", enableHA); code != 200 {
+		t.Fatalf("%d %v", code, st)
+	}
+	c := r.saved(t)
+	if pw, err := config.OpenPassword(c.HA.Password); c.HA.Host != "192.168.1.10" || err != nil || pw != "pw" || !c.HA.Enabled {
+		t.Fatalf("saved: %+v", c.HA)
+	}
+	if r.ha.changes() == n {
+		t.Fatal("the publisher wasn't told")
+	}
+	for body, want := range map[string]string{
+		`{"interval_s":0}`: "the interval is 1-300 s",
+		`{"password":"` + strings.Repeat("p", 128) + `"}`: "the password is at most 127 bytes",
+		`{"host":"192.168.1.10:1883"}`:                    "the broker's address is a host name or an IP address, without a port",
+	} {
+		if code, st := r.do(t, "PUT", "/api/home-assistant", body); code != 400 || st["error"] != want {
+			t.Fatalf("%s: %d %v", body, code, st)
+		}
+	}
+	if got := r.saved(t).HA; got != c.HA {
+		t.Fatalf("a refusal saved: %+v", got)
+	}
+}
+
+func TestANewBrokerDropsTheSavedPassword(t *testing.T) {
+	r := newUIRig(t)
+	put := func(body string) bool {
+		t.Helper()
+		code, st := r.do(t, "PUT", "/api/home-assistant", body)
+		if code != 200 {
+			t.Fatalf("%s: %d %v", body, code, st)
+		}
+		return haOf(st)["password_set"] == true
+	}
+	if !put(`{"enabled":true,"host":"a.lan","password":"pw"}`) {
+		t.Fatal("no password after setting one")
+	}
+	if put(`{"host":"b.lan"}`) {
+		t.Fatal("a new broker kept the old password")
+	}
+	if !put(`{"host":"b.lan","password":"pw2"}`) {
+		t.Fatal("no password after setting one for b")
+	}
+	if !put(`{"interval_s":10}`) {
+		t.Fatal("a new interval dropped the password")
+	}
+}
+
+func TestSettingsWhileOffAreNotChecked(t *testing.T) {
+	r := newUIRig(t)
+	if code, st := r.do(t, "PUT", "/api/home-assistant", `{"enabled":false,"port":0}`); code != 200 {
+		t.Fatalf("%d %v", code, st)
+	}
+}
+
+func TestRemoveSwitchesHAOffOnlyWhenItWorked(t *testing.T) {
+	r := newUIRig(t)
+	r.do(t, "PUT", "/api/home-assistant", enableHA)
+	if code, st := r.do(t, "POST", "/api/home-assistant/remove", `{}`); code != 200 || haOf(st)["enabled"] != false {
+		t.Fatalf("%d %v", code, st)
+	}
+	if r.saved(t).HA.Enabled {
+		t.Fatal("still enabled after a Remove")
+	}
+	r.do(t, "PUT", "/api/home-assistant", `{"enabled":true}`)
+	r.ha.mu.Lock()
+	r.ha.removeErr = errors.New("can't reach 192.168.1.10:1883")
+	r.ha.mu.Unlock()
+	if code, st := r.do(t, "POST", "/api/home-assistant/remove", `{}`); code != 400 || st["error"] != "can't reach 192.168.1.10:1883" {
+		t.Fatalf("%d %v", code, st)
+	}
+	if !r.saved(t).HA.Enabled {
+		t.Fatal("switched off after a failed Remove")
+	}
+}
+
+func TestSwitchHAOffSavesIt(t *testing.T) {
+	r := newUIRig(t)
+	r.do(t, "PUT", "/api/home-assistant", enableHA)
+	token := r.saved(t).Token
+	if err := r.ui.SwitchHAOff(); err != nil {
+		t.Fatal(err)
+	}
+	if c := r.saved(t); c.HA.Enabled || c.Token != token {
+		t.Fatalf("saved: %+v", c)
+	}
+}
+
+func TestAKeyPickedTwiceIsRefused(t *testing.T) {
+	r := newUIRig(t)
+	before := r.saved(t).Readings
+	code, st := r.do(t, "PUT", "/api/readings",
+		`[{"key":"k:cpu","id":"cpu_load","label":"CPU load","unit":"%","scale":1},`+
+			`{"key":"k:cpu","id":"cpu_x","label":"CPU x","unit":"%","scale":1}]`)
+	if code != 400 || st["error"] != "cpu_x: picked twice" {
+		t.Fatalf("%d %v", code, st)
+	}
+	if len(r.saved(t).Readings) != len(before) {
+		t.Fatal("a refused list was saved")
+	}
+}
+
+func TestConcurrentSavesKeepEachOthersChanges(t *testing.T) {
+	r := newUIRig(t)
+	list := `[{"key":"k:ram","id":"ram_used","label":"RAM used","unit":"MB","scale":1}]`
+	var wg sync.WaitGroup
+	for i := 0; i < 30; i++ {
+		wg.Go(func() { r.do(t, "PUT", "/api/readings", list) })
+		wg.Go(func() { r.do(t, "PUT", "/api/home-assistant", `{"host":"broker.lan"}`) })
+	}
+	wg.Wait()
+	c := r.saved(t)
+	if len(c.Readings) != 1 || c.Readings[0].Key != "k:ram" || c.HA.Host != "broker.lan" {
+		t.Fatalf("saved: %d readings, host %q", len(c.Readings), c.HA.Host)
+	}
+}
+
+func TestTheSectionsProblemShowsWhileOff(t *testing.T) {
+	r := newUIRig(t)
+	c := r.hub.Config()
+	c.HA = config.DefaultHA()
+	c.HA.Problem = "x"
+	r.hub.SetConfig(c)
+	if _, st := r.do(t, "GET", "/api/state", ""); haOf(st)["error"] != "x" {
+		t.Fatalf("home_assistant: %v", haOf(st))
 	}
 }

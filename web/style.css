@@ -19,7 +19,7 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 .pill.ok { color: var(--ok); } .pill.warn { color: var(--warn); } .pill.bad { color: var(--bad); }
 .error { color: var(--bad); }
 input, select, button { font: inherit; color: inherit; }
-input[type=text], input[type=number], select { background: transparent; border: 1px solid var(--line); border-radius: 4px; padding: 3px 6px; }
+input[type=text], input[type=number], input[type=password], select { background: transparent; border: 1px solid var(--line); border-radius: 4px; padding: 3px 6px; }
 button { background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: 4px 10px; cursor: pointer; }
 button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); }
 button:disabled { opacity: .5; cursor: default; }
@@ -38,3 +38,6 @@ td button { padding: 2px 7px; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 code { font: 13px ui-monospace, Menlo, Consolas, monospace; }
 .scroll { overflow-x: auto; }
+.ha { column-gap: 20px; } .ha span { white-space: nowrap; }
+.ha input[aria-label=broker], .ha input[aria-label=login], .ha input[aria-label=password] { width: 14em; }
+.ha input[aria-label="broker port"] { width: 5.5em; } .ha input[aria-label=every] { width: 4em; }

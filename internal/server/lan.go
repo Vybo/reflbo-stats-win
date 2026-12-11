@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -63,6 +64,8 @@ type Hub struct {
 	cfg        config.Config
 	catalog    []source.Entry
 	catalogVer uint64
+	readingsV  uint64 // moves when the picked readings change by value
+	haMS       int    // Home Assistant's interval; 0 while it isn't publishing
 	sample     source.Sample
 	sampleVer  uint64
 	boards     map[*board]bool
@@ -108,7 +111,35 @@ func (h *Hub) fastest() int {
 			}
 		}
 	}
+	if h.haMS > 0 && h.haMS < every {
+		every = h.haMS
+	}
 	return every
+}
+
+// SetHAInterval is the interval Home Assistant gets the readings at, 0 while it isn't publishing; the source is
+// read at least that often. Only a change wakes the read loop, so it is cheap to repeat.
+func (h *Hub) SetHAInterval(ms int) {
+	h.mu.Lock()
+	changed := ms != h.haMS
+	h.haMS = ms
+	h.mu.Unlock()
+	if changed {
+		h.nudge()
+	}
+}
+
+// Name is the computer's name, as /v1/info says it.
+func (h *Hub) Name() string { return h.name }
+
+// Version is the app's.
+func (h *Hub) Version() string { return h.version }
+
+// ReadingsVersion moves whenever the picked readings change, keys and scales included.
+func (h *Hub) ReadingsVersion() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.readingsV
 }
 
 func (h *Hub) nudge() {
@@ -131,13 +162,19 @@ func (h *Hub) Config() config.Config {
 	return h.cfg
 }
 
-// SetConfig takes new settings: a new selection reaches the boards as a catalogue, a new token closes them all.
+// SetConfig takes new settings: a changed catalogue reaches the boards, a new token closes them all, in the
+// background so the caller doesn't wait for their close handshakes.
 func (h *Hub) SetConfig(c config.Config) {
 	h.mu.Lock()
 	tokenChanged := c.Token != h.cfg.Token
+	if cat := source.Catalog(c.Readings); !reflect.DeepEqual(cat, h.catalog) {
+		h.catalog = cat
+		h.catalogVer++
+	}
+	if !(len(c.Readings) == 0 && len(h.cfg.Readings) == 0) && !reflect.DeepEqual(c.Readings, h.cfg.Readings) {
+		h.readingsV++
+	}
 	h.cfg = c
-	h.catalog = source.Catalog(c.Readings)
-	h.catalogVer++
 	var boards []*board
 	if tokenChanged {
 		for b := range h.boards {
@@ -145,9 +182,18 @@ func (h *Hub) SetConfig(c config.Config) {
 		}
 	}
 	h.mu.Unlock()
-	for _, b := range boards {
-		b.close(websocket.StatusPolicyViolation, "new token")
+	if len(boards) > 0 {
+		go closeBoards(boards, websocket.StatusPolicyViolation, "new token")
 	}
+}
+
+// closeBoards closes them all at once and returns when every one is closed.
+func closeBoards(boards []*board, code websocket.StatusCode, reason string) {
+	var wg sync.WaitGroup
+	for _, b := range boards {
+		wg.Go(func() { b.close(code, reason) })
+	}
+	wg.Wait()
 }
 
 // Boards lists the connected boards.
@@ -169,9 +215,7 @@ func (h *Hub) CloseAll() {
 		boards = append(boards, b)
 	}
 	h.mu.Unlock()
-	for _, b := range boards {
-		b.close(websocket.StatusGoingAway, "quit")
-	}
+	closeBoards(boards, websocket.StatusGoingAway, "quit")
 }
 
 // LAN is the boards' API: /v1/info and /v1/stream, both behind the token.
@@ -251,6 +295,7 @@ func (h *Hub) stream(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		delete(h.boards, b)
 		h.mu.Unlock()
+		h.nudge() /* the pace may be slower now */
 		b.close(websocket.StatusNormalClosure, "")
 	}()
 	conn, err := websocket.Accept(w, r, nil)

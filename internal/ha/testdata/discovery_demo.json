@@ -1,0 +1,310 @@
+{
+  "dev": {
+    "ids": [
+      "reflbo-stats-61c11b68"
+    ],
+    "name": "DESK-PC",
+    "mf": "reflbo",
+    "mdl": "reflbo-stats",
+    "sw": "1.2.0"
+  },
+  "o": {
+    "name": "reflbo-stats",
+    "sw": "1.2.0",
+    "url": "https://github.com/Vybo/reflbo-stats-win"
+  },
+  "qos": 1,
+  "cmps": {
+    "demo_cpu_clock": {
+      "p": "sensor",
+      "name": "CPU clock",
+      "unique_id": "reflbo-stats-61c11b68-demo:cpu:clock",
+      "default_entity_id": "sensor.desk_pc_cpu_clock",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['cpu_clock'] }}",
+      "unit_of_measurement": "MHz",
+      "device_class": "frequency",
+      "state_class": "measurement",
+      "suggested_display_precision": 0,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "demo_cpu_load": {
+      "p": "sensor",
+      "name": "CPU load",
+      "unique_id": "reflbo-stats-61c11b68-demo:cpu:load",
+      "default_entity_id": "sensor.desk_pc_cpu_load",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['cpu_load'] }}",
+      "unit_of_measurement": "%",
+      "state_class": "measurement",
+      "suggested_display_precision": 0,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "demo_cpu_power": {
+      "p": "sensor",
+      "name": "CPU power",
+      "unique_id": "reflbo-stats-61c11b68-demo:cpu:power",
+      "default_entity_id": "sensor.desk_pc_cpu_power",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['cpu_power'] }}",
+      "unit_of_measurement": "W",
+      "device_class": "power",
+      "state_class": "measurement",
+      "suggested_display_precision": 1,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "demo_cpu_temp": {
+      "p": "sensor",
+      "name": "CPU temp",
+      "unique_id": "reflbo-stats-61c11b68-demo:cpu:temp",
+      "default_entity_id": "sensor.desk_pc_cpu_temp",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['cpu_temp'] }}",
+      "unit_of_measurement": "°C",
+      "device_class": "temperature",
+      "state_class": "measurement",
+      "suggested_display_precision": 1,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "demo_disk_act": {
+      "p": "sensor",
+      "name": "Disk",
+      "unique_id": "reflbo-stats-61c11b68-demo:disk:act",
+      "default_entity_id": "sensor.desk_pc_disk_act",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['disk_act'] }}",
+      "unit_of_measurement": "%",
+      "state_class": "measurement",
+      "suggested_display_precision": 0,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "demo_fan_cpu": {
+      "p": "sensor",
+      "name": "CPU fan",
+      "unique_id": "reflbo-stats-61c11b68-demo:fan:cpu",
+      "default_entity_id": "sensor.desk_pc_cpu_fan",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['cpu_fan'] }}",
+      "unit_of_measurement": "RPM",
+      "state_class": "measurement",
+      "suggested_display_precision": 0,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "demo_gpu_load": {
+      "p": "sensor",
+      "name": "GPU load",
+      "unique_id": "reflbo-stats-61c11b68-demo:gpu:load",
+      "default_entity_id": "sensor.desk_pc_gpu_load",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['gpu_load'] }}",
+      "unit_of_measurement": "%",
+      "state_class": "measurement",
+      "suggested_display_precision": 0,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "demo_gpu_temp": {
+      "p": "sensor",
+      "name": "GPU temp",
+      "unique_id": "reflbo-stats-61c11b68-demo:gpu:temp",
+      "default_entity_id": "sensor.desk_pc_gpu_temp",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['gpu_temp'] }}",
+      "unit_of_measurement": "°C",
+      "device_class": "temperature",
+      "state_class": "measurement",
+      "suggested_display_precision": 1,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "demo_gpu_vram": {
+      "p": "sensor",
+      "name": "VRAM",
+      "unique_id": "reflbo-stats-61c11b68-demo:gpu:vram",
+      "default_entity_id": "sensor.desk_pc_gpu_vram",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['gpu_vram'] }}",
+      "unit_of_measurement": "GB",
+      "device_class": "data_size",
+      "state_class": "measurement",
+      "suggested_display_precision": 1,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "demo_mem_load": {
+      "p": "sensor",
+      "name": "RAM load",
+      "unique_id": "reflbo-stats-61c11b68-demo:mem:load",
+      "default_entity_id": "sensor.desk_pc_ram_load",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['ram_load'] }}",
+      "unit_of_measurement": "%",
+      "state_class": "measurement",
+      "suggested_display_precision": 0,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "demo_mem_used": {
+      "p": "sensor",
+      "name": "RAM used",
+      "unique_id": "reflbo-stats-61c11b68-demo:mem:used",
+      "default_entity_id": "sensor.desk_pc_ram_used",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['ram_used'] }}",
+      "unit_of_measurement": "GB",
+      "device_class": "data_size",
+      "state_class": "measurement",
+      "suggested_display_precision": 1,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "demo_net_down": {
+      "p": "sensor",
+      "name": "Download",
+      "unique_id": "reflbo-stats-61c11b68-demo:net:down",
+      "default_entity_id": "sensor.desk_pc_net_down",
+      "state_topic": "reflbo-stats/61c11b68/state",
+      "value_template": "{{ value_json['net_down'] }}",
+      "unit_of_measurement": "kB/s",
+      "device_class": "data_rate",
+      "state_class": "measurement",
+      "suggested_display_precision": 0,
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        },
+        {
+          "topic": "reflbo-stats/61c11b68/hwinfo",
+          "value_template": "{{ 'online' if value == 'ok' else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "expire_after": 30
+    },
+    "hwinfo": {
+      "p": "sensor",
+      "name": "HWiNFO",
+      "unique_id": "reflbo-stats-61c11b68-hwinfo",
+      "default_entity_id": "sensor.desk_pc_hwinfo",
+      "state_topic": "reflbo-stats/61c11b68/hwinfo",
+      "device_class": "enum",
+      "options": [
+        "ok",
+        "not running",
+        "shm off",
+        "stale"
+      ],
+      "entity_category": "diagnostic",
+      "availability": [
+        {
+          "topic": "reflbo-stats/61c11b68/availability"
+        }
+      ]
+    }
+  }
+}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,9 +12,11 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Vybo/reflbo-stats-win/internal/config"
+	"github.com/Vybo/reflbo-stats-win/internal/ha"
 	"github.com/Vybo/reflbo-stats-win/internal/source"
 	"github.com/Vybo/reflbo-stats-win/web"
 )
@@ -24,6 +27,14 @@ type Control interface {
 	SetAutostart(on bool) error
 }
 
+// HomeAssistant is the publisher as the page drives it (spec §6a); *ha.Publisher has it.
+type HomeAssistant interface {
+	Status() ha.Status
+	Changed()
+	Remove(ctx context.Context) error
+	DeviceID() string
+}
+
 // UI is the settings page and its API, served on the loopback interface only (spec §7).
 type UI struct {
 	Hub       *Hub
@@ -32,6 +43,11 @@ type UI struct {
 	Addresses func() []string // this PC's LAN addresses, for reflbo's PC page
 	// Listen opens the LAN API on a new port at once, closing the old one; the app's (internal/app)
 	Listen func(port int) error
+	HA     HomeAssistant // nil: no Home Assistant
+
+	// cfgMu is held by every read-modify-write of config.json, so two saves can't undo each other. Never held
+	// while calling HA.Remove: the publisher's SwitchOff takes it.
+	cfgMu sync.Mutex
 
 	mu        sync.Mutex
 	listening int    // the LAN port the boards reach now; 0 when it couldn't be opened
@@ -58,6 +74,8 @@ func (u *UI) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/readings", u.putReadings)
 	mux.HandleFunc("POST /api/token", u.newToken)
 	mux.HandleFunc("PUT /api/app", u.putApp)
+	mux.HandleFunc("PUT /api/home-assistant", u.putHA)
+	mux.HandleFunc("POST /api/home-assistant/remove", u.removeHA)
 	return guard(mux)
 }
 
@@ -133,18 +151,43 @@ func (u *UI) snapshot() map[string]any {
 			"error": lanError, "ui_port": cfg.UIPort, "token": config.Grouped(cfg.Token)},
 		"app": map[string]any{"version": u.Hub.version, "name": u.Hub.name, "autostart": autostart,
 			"config_path": u.Path},
+		"home_assistant": u.haSnapshot(cfg.HA),
 	}
+}
+
+// haSnapshot is the Home Assistant section as the page shows it; never the password, sealed or not.
+func (u *UI) haSnapshot(h config.HomeAssistant) map[string]any {
+	st, id := ha.Status{State: "off"}, ""
+	if u.HA != nil {
+		st, id = u.HA.Status(), u.HA.DeviceID()
+	}
+	msg := st.Error
+	if msg == "" && st.State == "off" {
+		msg = h.Problem
+	}
+	passwordSet := false
+	if h.Password != "" {
+		_, err := config.OpenPassword(h.Password)
+		passwordSet = err == nil
+	}
+	return map[string]any{"enabled": h.Enabled, "host": h.Host, "port": h.Port, "username": h.Username,
+		"prefix": h.Prefix, "interval_s": h.IntervalS, "password_set": passwordSet, "state": st.State,
+		"error": msg, "last_sent": st.LastSent, "device_id": id}
 }
 
 func (u *UI) state(w http.ResponseWriter, r *http.Request) {
 	reply(w, http.StatusOK, u.snapshot())
 }
 
+// save writes the settings and hands them to the hub and the publisher; the caller holds cfgMu.
 func (u *UI) save(c config.Config) error {
 	if err := config.Save(u.Path, c); err != nil {
 		return err
 	}
 	u.Hub.SetConfig(c)
+	if u.HA != nil {
+		u.HA.Changed()
+	}
 	return nil
 }
 
@@ -244,10 +287,24 @@ func (u *UI) putReadings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	seen := map[string]bool{}
+	for _, in := range sent {
+		if seen[in.Key] { /* one key, one entity in HA (spec §6a.6) */
+			id := in.ID
+			if id == "" {
+				id = in.Key
+			}
+			refuse(w, fmt.Errorf("%s: picked twice", id))
+			return
+		}
+		seen[in.Key] = true
+	}
 	picked := make([]config.Reading, len(sent)) // never nil: null is an empty list
 	for i := range sent {
 		picked[i] = withDefaults(sent[i], byKey[sent[i].Key], taken)
 	}
+	u.cfgMu.Lock()
+	defer u.cfgMu.Unlock()
 	c := u.Hub.Config()
 	c.Readings = picked
 	if err := config.Validate(c); err != nil {
@@ -262,6 +319,8 @@ func (u *UI) putReadings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *UI) newToken(w http.ResponseWriter, r *http.Request) {
+	u.cfgMu.Lock()
+	defer u.cfgMu.Unlock()
 	c := u.Hub.Config()
 	c.Token = config.NewToken()
 	if err := u.save(c); err != nil {
@@ -281,13 +340,15 @@ func (u *UI) putApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Port != nil {
+		u.cfgMu.Lock()
 		c := u.Hub.Config()
 		c.Port = *body.Port
-		if err := config.Validate(c); err != nil {
-			refuse(w, err)
-			return
+		err := config.Validate(c)
+		if err == nil {
+			err = u.save(c)
 		}
-		if err := u.save(c); err != nil {
+		u.cfgMu.Unlock()
+		if err != nil {
 			refuse(w, err)
 			return
 		}
@@ -302,4 +363,106 @@ func (u *UI) putApp(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reply(w, http.StatusOK, u.snapshot())
+}
+
+// putHA lays the sent Home Assistant settings over the saved ones. A password left out or empty keeps the
+// saved one, unless the broker or the login changed.
+func (u *UI) putHA(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled   *bool   `json:"enabled"`
+		Host      *string `json:"host"`
+		Port      *int    `json:"port"`
+		Username  *string `json:"username"`
+		Password  *string `json:"password"`
+		Prefix    *string `json:"prefix"`
+		IntervalS *int    `json:"interval_s"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		refuse(w, errors.New("send the settings as JSON"))
+		return
+	}
+	u.cfgMu.Lock()
+	defer u.cfgMu.Unlock()
+	c := u.Hub.Config()
+	h, old := c.HA, c.HA
+	if body.Enabled != nil {
+		h.Enabled = *body.Enabled
+	}
+	if body.Host != nil {
+		h.Host = strings.TrimSpace(*body.Host)
+	}
+	if body.Port != nil {
+		h.Port = *body.Port
+	}
+	if body.Username != nil {
+		h.Username = strings.TrimSpace(*body.Username)
+	}
+	if body.Prefix != nil {
+		h.Prefix = *body.Prefix
+	}
+	if body.IntervalS != nil {
+		h.IntervalS = *body.IntervalS
+	}
+	switch {
+	case body.Password != nil && *body.Password != "":
+		if len(*body.Password) > config.MaxSecretLen {
+			refuse(w, fmt.Errorf("the password is at most %d bytes", config.MaxSecretLen))
+			return
+		}
+		sealed, err := config.SealPassword(*body.Password)
+		if err != nil {
+			refuse(w, err)
+			return
+		}
+		h.Password = sealed
+	case h.Host != old.Host || h.Port != old.Port || h.Username != old.Username:
+		h.Password = "" // another broker or login doesn't get the old one's password
+	}
+	if err := config.CheckHA(h); err != nil {
+		refuse(w, err)
+		return
+	}
+	h.Problem = ""
+	c.HA = h
+	if err := u.save(c); err != nil {
+		refuse(w, err)
+		return
+	}
+	reply(w, http.StatusOK, u.snapshot())
+}
+
+// removeHA takes the device out of Home Assistant, then saves HA off; it saves nothing when that fails.
+func (u *UI) removeHA(w http.ResponseWriter, r *http.Request) {
+	var body struct{}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		refuse(w, errors.New("send {}"))
+		return
+	}
+	if u.HA == nil {
+		refuse(w, errors.New("Home Assistant isn't available"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := u.HA.Remove(ctx); err != nil {
+		refuse(w, err)
+		return
+	}
+	if err := u.SwitchHAOff(); err != nil {
+		refuse(w, err)
+		return
+	}
+	reply(w, http.StatusOK, u.snapshot())
+}
+
+// SwitchHAOff saves Home Assistant off: after a Remove, and when HA deleted the device (the publisher's SwitchOff).
+func (u *UI) SwitchHAOff() error {
+	u.cfgMu.Lock()
+	defer u.cfgMu.Unlock()
+	c := u.Hub.Config()
+	if !c.HA.Enabled {
+		return nil
+	}
+	c.HA.Enabled = false
+	return u.save(c)
 }

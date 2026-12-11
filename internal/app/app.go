@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Vybo/reflbo-stats-win/internal/config"
+	"github.com/Vybo/reflbo-stats-win/internal/ha"
 	"github.com/Vybo/reflbo-stats-win/internal/server"
 	"github.com/Vybo/reflbo-stats-win/internal/source"
 )
@@ -31,14 +32,21 @@ type Options struct {
 	Log        *log.Logger
 }
 
+// The hub is what the Home Assistant publisher reads.
+var _ ha.Hub = (*server.Hub)(nil)
+
 type App struct {
 	Hub    *server.Hub
+	HA     *ha.Publisher
 	UIURL  string // the settings page
 	cancel context.CancelFunc
-	ui     *http.Server
-	done   chan struct{}
-	once   sync.Once
-	log    *log.Logger
+
+	haCancel context.CancelFunc
+	haDone   chan struct{} // closed when the publisher has said offline and returned
+	ui       *http.Server
+	done     chan struct{}
+	once     sync.Once
+	log      *log.Logger
 
 	lanMu   sync.Mutex
 	lan     *http.Server // nil while no LAN port is open
@@ -131,8 +139,17 @@ func Start(ctx context.Context, o Options) (*App, error) {
 	a := &App{Hub: hub, UIURL: fmt.Sprintf("http://127.0.0.1:%d/", cfg.UIPort), cancel: cancel, done: make(chan struct{}),
 		log: logger}
 	ui := &server.UI{Hub: hub, Path: o.ConfigPath, Control: o.Control, Addresses: Addresses, Listen: a.listenLAN}
+	a.HA = ha.New(ha.Options{Hub: hub, DeviceID: ha.DeviceID(), Open: config.OpenPassword, SwitchOff: ui.SwitchHAOff,
+		Log: logger})
+	ui.HA = a.HA
 	a.ui = &http.Server{Handler: ui.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go hub.Run(runCtx)
+	haCtx, haCancel := context.WithCancel(runCtx)
+	a.haCancel, a.haDone = haCancel, make(chan struct{})
+	go func() {
+		defer close(a.haDone)
+		a.HA.Run(haCtx)
+	}()
 	// A LAN port another program holds doesn't stop the app: the page says why, and a new port opens at once.
 	lanErr := a.listenLAN(cfg.Port)
 	if lanErr != nil {
@@ -148,17 +165,24 @@ func Start(ctx context.Context, o Options) (*App, error) {
 	return a, nil
 }
 
-// Quit closes the boards' connections cleanly, then both listeners (spec §8).
+// Quit shuts the LAN port, so no board comes in while the others leave; then, at once, closes the boards'
+// connections cleanly and has Home Assistant told offline; then closes the settings page (spec §8).
 func (a *App) Quit() {
 	a.once.Do(func() {
-		a.Hub.CloseAll()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
 		a.lanMu.Lock()
 		if a.lan != nil {
-			a.lan.Shutdown(ctx)
+			a.lan.Close() // the boards' connections are hijacked: they stay for CloseAll
 		}
 		a.lanMu.Unlock()
+		var wg sync.WaitGroup
+		wg.Go(a.Hub.CloseAll)
+		wg.Go(func() {
+			a.haCancel()
+			<-a.haDone
+		})
+		wg.Wait()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
 		a.ui.Shutdown(ctx)
 		a.cancel()
 		close(a.done)
